@@ -67,7 +67,6 @@ func TestParseURIAndRenderTOML(t *testing.T) {
 		"http://example.com",
 		"tsubasa://1.2.3.4:15300",
 		"tsubasa://pw@1.2.3.4:15300?look=quic&obfs=tls&sni=www.bing.com",
-		"tsubasa://pw@1.2.3.4:15300?look=quic",
 		"tsubasa://pw@1.2.3.4:15300?transport=tcp&look=quic&sni=www.bing.com",
 		"tsubasa://pw@1.2.3.4:15300?via=chainpw",
 	} {
@@ -102,6 +101,152 @@ func TestDiagnoseLog(t *testing.T) {
 func TestParseYamabikoVersion(t *testing.T) {
 	if got := parseYamabikoVersion("yamabiko 310.30 (wire protocol 2; go1.27.3 darwin/arm64; fec amx)\n"); got != "310.30" {
 		t.Fatalf("版本解析失败：%q", got)
+	}
+}
+
+func TestParseURIAndRenderFakeTCP(t *testing.T) {
+	// 1. Fake-TCP + look=tls + sni + hello=browser
+	raw := "tsubasa://some_password@23.82.99.2:15301?transport=faketcp&look=tls&sni=www.fastly.com&hello=browser#HDZ-SFO2-FakeTCP"
+	n, err := ParseURI(raw)
+	if err != nil {
+		t.Fatalf("解析 Fake-TCP 节点失败：%v", err)
+	}
+	if n.Name != "HDZ-SFO2-FakeTCP" || n.Server != "23.82.99.2:15301" || n.Password != "some_password" ||
+		n.Transport != "faketcp" || n.Look != "tls" || n.SNI != "www.fastly.com" || n.Hello != "browser" ||
+		n.Obfs || !n.NeedsFakeTCP() {
+		t.Fatalf("Fake-TCP 解析字段不对：%+v", n)
+	}
+	if sum := n.Summary(); !strings.Contains(sum, "faketcp") || !strings.Contains(sum, "tls 偷站 (www.fastly.com)") {
+		t.Fatalf("Fake-TCP 摘要不对：%q", sum)
+	}
+	toml := RenderYamabikoTOML(n, defaultSettings())
+	for _, want := range []string{
+		`password     = "some_password"`,
+		`exits        = ["HDZ-SFO2-FakeTCP=23.82.99.2:15301"]`,
+		`socks-listen = "127.0.0.1:1080"`,
+		`transport    = "faketcp"`,
+		`paths        = 1`,
+		`look         = "tls"`,
+		`look-name    = "www.fastly.com"`,
+		"enabled = true",
+	} {
+		if !strings.Contains(toml, want) {
+			t.Errorf("Fake-TCP 配置缺少 %s:\n%s", want, toml)
+		}
+	}
+	if strings.Contains(toml, "hop") || strings.Contains(toml, "[obfs]") {
+		t.Errorf("Fake-TCP 配置不应含 hop 或 [obfs]:\n%s", toml)
+	}
+
+	// 2. faketcp-auto + look=quic + hello=browser
+	nAuto, err := ParseURI("tsubasa://pw@1.2.3.4:15300?transport=faketcp-auto&look=quic&sni=www.fastly.com&hello=browser#auto-node")
+	if err != nil {
+		t.Fatalf("解析 faketcp-auto 节点失败：%v", err)
+	}
+	if !nAuto.NeedsFakeTCP() || nAuto.Hello != "browser" {
+		t.Fatalf("faketcp-auto 解析字段不对：%+v", nAuto)
+	}
+	tomlAuto := RenderYamabikoTOML(nAuto, defaultSettings())
+	for _, want := range []string{
+		`transport    = "faketcp-auto"`,
+		`paths        = 1`,
+		`look         = "quic"`,
+		`look-name    = "www.fastly.com"`,
+	} {
+		if !strings.Contains(tomlAuto, want) {
+			t.Errorf("faketcp-auto 配置缺少 %s:\n%s", want, tomlAuto)
+		}
+	}
+	if strings.Contains(tomlAuto, "hop") {
+		t.Errorf("faketcp-auto 配置不应含 hop:\n%s", tomlAuto)
+	}
+
+	// 3. 313.33+ 无 sni 的 look=tls 与 look=quic 节点（自动选站且不输出空 look-name）
+	nNoSNIFT, err := ParseURI("tsubasa://pw@1.2.3.4:15301?transport=faketcp&look=tls&hello=unknown#no-sni-ft")
+	if err != nil {
+		t.Fatalf("解析无 sni Fake-TCP 节点失败：%v", err)
+	}
+	if nNoSNIFT.Hello != "" || !strings.Contains(nNoSNIFT.Summary(), "tls 偷站 (自动选站)") {
+		t.Fatalf("无 sni Fake-TCP 节点状态异常：%+v summary=%q", nNoSNIFT, nNoSNIFT.Summary())
+	}
+	tomlNoSNIFT := RenderYamabikoTOML(nNoSNIFT, defaultSettings())
+	if !strings.Contains(tomlNoSNIFT, `look         = "tls"`) || strings.Contains(tomlNoSNIFT, "look-name") {
+		t.Errorf("无 sni Fake-TCP 配置不应包含 look-name:\n%s", tomlNoSNIFT)
+	}
+
+	nNoSNIQUIC, err := ParseURI("tsubasa://pw@1.2.3.4:15300?look=quic#no-sni-quic")
+	if err != nil {
+		t.Fatalf("解析无 sni QUIC 节点失败：%v", err)
+	}
+	if !strings.Contains(nNoSNIQUIC.Summary(), "quic 偷站 (自动选站)") {
+		t.Fatalf("无 sni QUIC 摘要不对：%q", nNoSNIQUIC.Summary())
+	}
+	tomlNoSNIQUIC := RenderYamabikoTOML(nNoSNIQUIC, defaultSettings())
+	if !strings.Contains(tomlNoSNIQUIC, `look         = "quic"`) || strings.Contains(tomlNoSNIQUIC, "look-name") {
+		t.Errorf("无 sni QUIC 配置不应包含 look-name:\n%s", tomlNoSNIQUIC)
+	}
+
+	// 4. Fake-TCP 冲突参数仍应拒绝
+	for _, bad := range []string{
+		"tsubasa://pw@1.2.3.4:15301?transport=faketcp&look=quic&sni=www.fastly.com",
+		"tsubasa://pw@1.2.3.4:15301?transport=udp&look=tls&sni=www.fastly.com",
+		"tsubasa://pw@1.2.3.4:15301?transport=faketcp&look=tls&obfs=tls&sni=www.fastly.com",
+	} {
+		if _, err := ParseURI(bad); err == nil {
+			t.Errorf("非法 Fake-TCP 链接未拒绝：%s", bad)
+		}
+	}
+}
+
+func TestVersionLess(t *testing.T) {
+	cases := []struct {
+		cur, min string
+		want     bool
+	}{
+		{"310.30", "313.70", true},
+		{"313.70", "313.70", false},
+		{"313.90", "313.70", false},
+		{"313.90-yamabiko", "313.70", false},
+		{"312.9", "312.25", true},
+		{"v312.24", "312.25", true},
+		{"", "313.70", false},
+		{"bad", "313.70", false},
+	}
+	for _, tc := range cases {
+		if got := versionLess(tc.cur, tc.min); got != tc.want {
+			t.Errorf("versionLess(%q, %q) = %v, want %v", tc.cur, tc.min, got, tc.want)
+		}
+	}
+	if minFakeTCPCoreVersionForOS("darwin") != "313.70" {
+		t.Errorf("darwin min version mismatch")
+	}
+	if minFakeTCPCoreVersionForOS("linux") != "312.25" {
+		t.Errorf("linux min version mismatch")
+	}
+	if minFakeTCPCoreVersionForOS("windows") != "312.25" {
+		t.Errorf("windows min version mismatch")
+	}
+}
+
+func TestDiagnoseLogFakeTCP(t *testing.T) {
+	n := Node{Name: "ft", Server: "23.82.99.2:15301", Transport: "faketcp"}
+	if got := diagnoseLog("faketcp: /dev/bpf (needs root): permission denied", n); !strings.Contains(got, "root") {
+		t.Fatalf("未识别 macOS /dev/bpf 权限报错：%q", got)
+	}
+	if got := diagnoseLog("faketcp: socket (need CAP_NET_RAW/root): operation not permitted", n); !strings.Contains(got, "root") {
+		t.Fatalf("未识别 CAP_NET_RAW 权限报错：%q", got)
+	}
+	for _, msg := range []string{
+		"faketcp: fake TCP on Windows needs WinDivert.dll and WinDivert64.sys beside the executable",
+		"faketcp: WinDivert64.sys is not beside WinDivert.dll",
+		"faketcp: fake TCP on Windows needs an administrator",
+	} {
+		if got := diagnoseLog(msg, n); !strings.Contains(got, "WinDivert") {
+			t.Fatalf("未识别 Windows WinDivert/管理员报错 (%s)：%q", msg, got)
+		}
+	}
+	if got := diagnoseLog("faketcp: unsupported on this platform", n); !strings.Contains(got, "tsb update") {
+		t.Fatalf("未识别 unsupported 报错：%q", got)
 	}
 }
 

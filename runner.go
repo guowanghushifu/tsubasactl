@@ -19,6 +19,8 @@ import (
 	"time"
 )
 
+var errNeedRootToStop = errors.New("需要 root/管理员权限停止当前代理")
+
 func runningPID() int {
 	b, err := os.ReadFile(pidFile())
 	if err != nil {
@@ -53,15 +55,100 @@ func prepareConfig(st *State) (Node, error) {
 	return *n, nil
 }
 
+func prepareFakeTCPStart(node Node, subCmd string) (delegated bool, err error) {
+	if !node.NeedsFakeTCP() {
+		return false, nil
+	}
+	if minVer := minFakeTCPCoreVersion(); minVer != "" {
+		curVer := coreVersion()
+		if curVer != "" && versionLess(curVer, minVer) {
+			if isInteractiveTTY() {
+				warn("当前 yamabiko 版本 %s 低于 %s Fake-TCP 最低要求 %s", curVer, runtime.GOOS, minVer)
+				if confirm("是否现在自动更新官方 yamabiko 核心？", true) {
+					if uerr := installCore(""); uerr != nil {
+						if node.Transport == "faketcp" {
+							return false, fmt.Errorf("更新 yamabiko 失败：%v", uerr)
+						}
+						warn("更新 yamabiko 失败（%v），将继续以仅 UDP 模式启动", uerr)
+						return false, nil
+					}
+					curVer = coreVersion()
+				}
+			}
+			if curVer != "" && versionLess(curVer, minVer) {
+				if node.Transport == "faketcp" {
+					return false, fmt.Errorf("当前 yamabiko %s 低于 %s Fake-TCP 最低要求 %s，请先执行 tsb update", curVer, runtime.GOOS, minVer)
+				}
+				warn("当前 yamabiko %s 低于 %s Fake-TCP 最低要求 %s，将继续以仅 UDP 模式启动", curVer, runtime.GOOS, minVer)
+				return false, nil
+			}
+		}
+	}
+
+	ready, canSudo, summary, guide := checkFakeTCPPlatform(coreBinPath())
+	if ready {
+		return false, nil
+	}
+
+	if node.Transport == "faketcp" {
+		if canSudo && isInteractiveTTY() {
+			warn("Fake-TCP 前置检查：%s", summary)
+			if runtime.GOOS == "linux" {
+				info("提示：也可一次性授权免 sudo：sudo setcap cap_net_raw,cap_net_admin+ep %s", strconv.Quote(coreBinPath()))
+			}
+			if confirm("是否现在使用 sudo 提权运行？", true) {
+				return true, runWithSudo([]string{subCmd})
+			}
+			return false, errors.New("已取消提权；" + guide)
+		}
+		return false, errors.New(guide)
+	}
+
+	if canSudo && isInteractiveTTY() {
+		warn("Fake-TCP 自动回退前置检查：%s", summary)
+		if runtime.GOOS == "linux" {
+			info("提示：也可一次性授权免 sudo：sudo setcap cap_net_raw,cap_net_admin+ep %s", strconv.Quote(coreBinPath()))
+		}
+		if confirm("是否使用 sudo 提权以启用 Fake-TCP 自动回退？（选 n 则仅用 UDP 启动）", true) {
+			return true, runWithSudo([]string{subCmd})
+		}
+		info("将继续以仅 UDP 模式启动（Fake-TCP 回退未启用）")
+		return false, nil
+	}
+	warn("Fake-TCP 未就绪（%s），将继续以仅 UDP 模式启动", summary)
+	return false, nil
+}
+
+func stopExistingForRestart(subCmd, reason string) (delegated bool, err error) {
+	pid := runningPID()
+	if pid == 0 {
+		return false, nil
+	}
+	info("%s（PID %d），先停止旧进程再继续", reason, pid)
+	if err := stopPID(pid); err != nil {
+		if errors.Is(err, errNeedRootToStop) && isInteractiveTTY() && confirm("已有代理正以 root 权限运行，是否使用 sudo 提权重启？", true) {
+			return true, runWithSudo([]string{subCmd})
+		}
+		return false, err
+	}
+	_ = os.Remove(pidFile())
+	return false, nil
+}
+
 // 后台启动 yamabiko 核心，并实时诊断握手、流模式和本机代理拦截
 func startDaemon(st *State) error {
+	active, _ := st.activeNode()
+	if active == nil {
+		return errors.New("还没有任何节点，请先添加 tsubasa:// 链接")
+	}
 	if err := ensureCore(); err != nil {
 		return err
 	}
-	if pid := runningPID(); pid > 0 {
-		info("代理已经在运行（PID %d），先停止旧进程再重启", pid)
-		stopPID(pid)
-		_ = os.Remove(pidFile())
+	if delegated, err := prepareFakeTCPStart(*active, "start"); err != nil || delegated {
+		return err
+	}
+	if delegated, err := stopExistingForRestart("start", "代理已经在运行"); err != nil || delegated {
+		return err
 	}
 	node, err := prepareConfig(st)
 	if err != nil {
@@ -74,10 +161,12 @@ func startDaemon(st *State) error {
 	if err := os.MkdirAll(dataDir(), 0700); err != nil {
 		return err
 	}
+	chownToSudoUser(dataDir())
 	lf, err := os.OpenFile(logFile(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
+	chownToSudoUser(logFile())
 
 	cmd := exec.Command(coreBinPath(), "-v", "-config", confFile())
 	cmd.Stdout = lf
@@ -100,7 +189,14 @@ func startDaemon(st *State) error {
 		}
 		if tcpReachable(st.Settings.ListenAddr) {
 			logs := readLogText()
-			ok("代理已启动（PID %d），本地监听 %s（SOCKS5 + HTTP）", pid, st.Settings.ListenAddr)
+			tpLabel := ""
+			switch node.EffectiveTransport() {
+			case "faketcp":
+				tpLabel = "，传输：Fake-TCP"
+			case "faketcp-auto":
+				tpLabel = "，传输：UDP + Fake-TCP 自动"
+			}
+			ok("代理已启动（PID %d），本地监听 %s（SOCKS5 + HTTP%s）", pid, st.Settings.ListenAddr, tpLabel)
 			if strings.Contains(logs, "the exit takes streams") {
 				ok("服务端已开启流模式（the exit takes streams），抗丢包加速生效")
 			} else if strings.Contains(logs, "PACKET MODE, NOT STREAMS") {
@@ -109,7 +205,7 @@ func startDaemon(st *State) error {
 			return nil
 		}
 		if hint := diagnoseLog(readLogText(), node); hint != "" {
-			stopPID(pid)
+			_ = stopPID(pid)
 			_ = os.Remove(pidFile())
 			return errors.New(hint)
 		}
@@ -119,34 +215,54 @@ func startDaemon(st *State) error {
 	// 超时还没监听起来，但不一定是进程死掉，可能是握手一直在重试
 	logs := readLogText()
 	if hint := diagnoseLog(logs, node); hint != "" {
-		stopPID(pid)
+		_ = stopPID(pid)
 		_ = os.Remove(pidFile())
 		return errors.New(hint)
 	}
-	stopPID(pid)
+	_ = stopPID(pid)
 	_ = os.Remove(pidFile())
-	return fmt.Errorf("12 秒内未能完成握手（服务器 %s 无响应，请检查 VPS 防火墙/云安全组 UDP 端口或密码）：\n%s", node.Server, tailLog(12))
+	var netHint string
+	switch node.EffectiveTransport() {
+	case "faketcp":
+		netHint = "服务器 %s 无响应，请检查 VPS 防火墙/云安全组 TCP 端口、服务端是否开启 Fake-TCP 以及密码/SNI"
+	case "faketcp-auto":
+		netHint = "服务器 %s 无响应，请检查 VPS 防火墙/云安全组 UDP/TCP 端口或密码"
+	default:
+		netHint = "服务器 %s 无响应，请检查 VPS 防火墙/云安全组 UDP 端口或密码"
+	}
+	return fmt.Errorf("12 秒内未能完成握手（"+netHint+"）：\n%s", node.Server, tailLog(12))
 }
 
-func stopDaemon() {
+func stopDaemon() error {
 	pid := runningPID()
 	if pid == 0 {
 		info("代理当前没有运行")
-		return
+		return nil
 	}
-	stopPID(pid)
+	if err := stopPID(pid); err != nil {
+		if errors.Is(err, errNeedRootToStop) && isInteractiveTTY() && confirm("代理正以 root 权限运行，是否使用 sudo 提权停止？", true) {
+			return runWithSudo([]string{"stop"})
+		}
+		return err
+	}
 	_ = os.Remove(pidFile())
 	ok("已停止代理（PID %d）", pid)
+	return nil
 }
 
 func runForeground(st *State) error {
+	active, _ := st.activeNode()
+	if active == nil {
+		return errors.New("还没有任何节点，请先添加 tsubasa:// 链接")
+	}
 	if err := ensureCore(); err != nil {
 		return err
 	}
-	if pid := runningPID(); pid > 0 {
-		warn("检测到后台已有代理在跑（PID %d），先停止它再前台运行", pid)
-		stopPID(pid)
-		_ = os.Remove(pidFile())
+	if delegated, err := prepareFakeTCPStart(*active, "run"); err != nil || delegated {
+		return err
+	}
+	if delegated, err := stopExistingForRestart("run", "检测到后台已有代理在跑"); err != nil || delegated {
+		return err
 	}
 	node, err := prepareConfig(st)
 	if err != nil {
@@ -168,7 +284,7 @@ func runForeground(st *State) error {
 	defer signal.Stop(sigCh)
 	go func() {
 		<-sigCh
-		stopPID(cmd.Process.Pid)
+		_ = stopPID(cmd.Process.Pid)
 	}()
 	return cmd.Wait()
 }
@@ -199,6 +315,15 @@ func diagnoseLog(logs string, node Node) string {
 	switch {
 	case strings.Contains(low, "no route to host"):
 		return fmt.Sprintf("发往 %s 的流量被本机网络或现有代理（如 Shadowrocket / Clash / v2rayN 的 TUN）拦截。请在现有代理规则里把 %s 设为直连（DIRECT），开 TUN 时还需把 %s/32 加进路由排除地址（route_exclude_address），或先关闭其他代理后再启动", node.Server, node.Host(), node.Host())
+	case strings.Contains(low, "windivert") || strings.Contains(low, "needs an administrator"):
+		return fmt.Sprintf("Fake-TCP 在 Windows 下需要管理员权限，且必须把 WinDivert.dll 与 WinDivert64.sys 放到核心目录 %s 后以管理员身份运行", filepath.Dir(coreBinPath()))
+	case strings.Contains(low, "faketcp:") && (strings.Contains(low, "needs root") || strings.Contains(low, "cap_net_raw") || strings.Contains(low, "operation not permitted") || strings.Contains(low, "permission denied") || strings.Contains(low, "/dev/bpf")):
+		if runtime.GOOS == "linux" {
+			return fmt.Sprintf("Fake-TCP 需要 root 或 CAP_NET_RAW 权限，请执行 sudo setcap cap_net_raw,cap_net_admin+ep %s 或使用 sudo tsb start", strconv.Quote(coreBinPath()))
+		}
+		return "Fake-TCP 需要 root 权限（打开 raw socket / BPF 设备），请使用 sudo tsb start 启动"
+	case strings.Contains(low, "faketcp") && (strings.Contains(low, "unsupported") || strings.Contains(low, "not supported") || strings.Contains(low, "invalid transport")):
+		return "当前安装的 yamabiko 核心版本不支持此平台上的 Fake-TCP，请先执行 tsb update 升级核心"
 	case strings.Contains(low, "invalid config:"):
 		return "配置校验未通过，请看日志：\n" + tailLog(8)
 	case strings.Contains(low, "no protocol version in common"):
@@ -390,7 +515,12 @@ func uninstallClient(yes bool) (bool, error) {
 	}
 
 	if pid := runningPID(); pid > 0 {
-		stopPID(pid)
+		if err := stopPID(pid); err != nil {
+			if errors.Is(err, errNeedRootToStop) {
+				return false, fmt.Errorf("代理正以 root 权限运行（PID %d），请使用 sudo tsb uninstall 卸载", pid)
+			}
+			return false, fmt.Errorf("停止后台代理失败：%v", err)
+		}
 		_ = os.Remove(pidFile())
 		ok("已停止代理（PID %d）", pid)
 	}

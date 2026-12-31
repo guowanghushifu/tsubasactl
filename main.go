@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -56,7 +57,8 @@ func statusLine(st *State) {
 	}
 	fmt.Printf("  yamabiko 核心: %s\n", ver)
 	fmt.Printf("  运行状态: %s\n", stateStr)
-	if n, _ := st.activeNode(); n != nil {
+	n, _ := st.activeNode()
+	if n != nil {
 		fmt.Printf("  当前节点: %s  (%s)\n", n.Name, n.Summary())
 	} else {
 		fmt.Printf("  当前节点: 未添加\n")
@@ -68,9 +70,40 @@ func statusLine(st *State) {
 	hopStr := st.Settings.Hop
 	if hopStr == "" {
 		hopStr = "关"
+	} else if n != nil && n.EffectiveTransport() == "faketcp" {
+		hopStr = "仅 UDP 生效"
 	}
 	fmt.Printf("  代理端口: %s   并发路径: %d   定时换端口: %s   FEC: %s\n",
 		st.Settings.ListenAddr, st.Settings.Paths, hopStr, fecStr)
+	if n != nil && n.NeedsFakeTCP() {
+		printFakeTCPStatus(ver)
+	}
+}
+
+func printFakeTCPStatus(ver string) {
+	if minVer := minFakeTCPCoreVersion(); minVer != "" && ver != "" && versionLess(ver, minVer) {
+		fmt.Printf("  Fake-TCP 环境: ! yamabiko %s 过旧（%s 需 >= %s，请执行 tsb update）\n", ver, runtime.GOOS, minVer)
+		return
+	}
+	ready, _, summary, _ := checkFakeTCPPlatform(coreBinPath())
+	if ready {
+		fmt.Printf("  Fake-TCP 环境: ✓ %s\n", summary)
+	} else {
+		fmt.Printf("  Fake-TCP 环境: ! %s\n", summary)
+	}
+}
+
+func warnLinuxSetcapIfNeeded(st *State) {
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		return
+	}
+	for _, n := range st.Nodes {
+		if n.NeedsFakeTCP() {
+			warn("已替换 yamabiko 二进制，Linux 若之前配置过免 sudo 的 setcap 权限，请重新执行：")
+			info("  sudo setcap cap_net_raw,cap_net_admin+ep %s", strconv.Quote(coreBinPath()))
+			return
+		}
+	}
 }
 
 func addInput(st *State, raw string) error {
@@ -167,7 +200,9 @@ func menuManageNodes(st *State) {
 		_ = st.save()
 		ok("已删除节点：%s", chosen.Name)
 		if len(st.Nodes) == 0 && runningPID() > 0 {
-			stopDaemon()
+			if err := stopDaemon(); err != nil {
+				fail("%v", err)
+			}
 		}
 	}
 }
@@ -202,6 +237,9 @@ func menuSettings(st *State) {
 		case 1:
 			st.Settings.Paths = askInt("并发路径数 paths", st.Settings.Paths, 1, 16)
 		case 2:
+			if n, _ := st.activeNode(); n != nil && n.EffectiveTransport() == "faketcp" {
+				info("提示：当前节点使用 Fake-TCP，定时换端口 hop 仅对 UDP 节点生效")
+			}
 			v := ask("定期换源端口间隔（例如 10m、30m，填 0 关闭）", st.Settings.Hop)
 			if v == "0" || strings.EqualFold(v, "off") {
 				st.Settings.Hop = ""
@@ -242,7 +280,7 @@ func printGuide(st *State) {
 	fmt.Printf(`接进 v2rayN（推荐做分流；跑满速优先用系统代理）：
   1. 顶部「设置 → 路由设置」里编辑当前规则集，新增一条并拖到最顶部：
      出站标签选 direct，IP 填 %s   （防止回环）
-  2. 如果开启了「启用 Tun」，务必在「设置 → Tun 模式设置」里补两项，否则高频 UDP 会绕进虚拟网卡，把速度卡在 300M 左右并拉高 CPU 和丢包：
+  2. 如果开启了「启用 Tun」，务必在「设置 → Tun 模式设置」里补两项，否则高频 UDP / Fake-TCP 流量会绕进虚拟网卡，把速度卡在 300M 左右并拉高 CPU 和丢包：
      - 路由排除地址（route_exclude_address）添加：%s/32
      - 协议栈（stack）选 system，不要用 gvisor
   3. 顶部「服务器 → 添加 Socks 服务器」：
@@ -305,7 +343,9 @@ func menu(st *State) {
 					fail("%v", err)
 				}
 			case 1:
-				stopDaemon()
+				if err := stopDaemon(); err != nil {
+					fail("%v", err)
+				}
 			case 2:
 				if err := runForeground(st); err != nil {
 					warn("前台运行结束：%v", err)
@@ -336,14 +376,23 @@ func menu(st *State) {
 				// skip
 			} else {
 				wasUp := runningPID() > 0
+				stoppedOK := true
 				if wasUp {
-					stopDaemon()
+					if err := stopDaemon(); err != nil {
+						fail("%v", err)
+						stoppedOK = false
+					}
 				}
-				if err := installCore(latest); err != nil {
-					fail("%v", err)
-				} else if wasUp {
-					if err := startDaemon(st); err != nil {
-						fail("重启失败：%v", err)
+				if stoppedOK {
+					if err := installCore(latest); err != nil {
+						fail("%v", err)
+					} else {
+						warnLinuxSetcapIfNeeded(st)
+						if wasUp {
+							if err := startDaemon(st); err != nil {
+								fail("重启失败：%v", err)
+							}
+						}
 					}
 				}
 			}
@@ -474,7 +523,10 @@ func main() {
 			os.Exit(1)
 		}
 	case "stop":
-		stopDaemon()
+		if err := stopDaemon(); err != nil {
+			fail("%v", err)
+			os.Exit(1)
+		}
 	case "status":
 		statusLine(st)
 	case "test":
@@ -495,12 +547,16 @@ func main() {
 	case "update":
 		wasUp := runningPID() > 0
 		if wasUp {
-			stopDaemon()
+			if err := stopDaemon(); err != nil {
+				fail("%v", err)
+				os.Exit(1)
+			}
 		}
 		if err := installCore(""); err != nil {
 			fail("%v", err)
 			os.Exit(1)
 		}
+		warnLinuxSetcapIfNeeded(st)
 		if wasUp {
 			if err := startDaemon(st); err != nil {
 				fail("重启失败：%v", err)

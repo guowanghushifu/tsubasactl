@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +43,57 @@ func coreVersion() string {
 		return ""
 	}
 	return parseYamabikoVersion(string(out))
+}
+
+func parseVersionTuple(v string) (major, minor int, ok bool) {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(s, "v")
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" {
+		return 0, 0, false
+	}
+	parts := strings.Split(s, ".")
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, false
+	}
+	min := 0
+	if len(parts) >= 2 && parts[1] != "" {
+		min, err = strconv.Atoi(parts[1])
+		if err != nil {
+			return 0, 0, false
+		}
+	}
+	return maj, min, true
+}
+
+func versionLess(cur, min string) bool {
+	cMaj, cMin, ok1 := parseVersionTuple(cur)
+	mMaj, mMin, ok2 := parseVersionTuple(min)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if cMaj != mMaj {
+		return cMaj < mMaj
+	}
+	return cMin < mMin
+}
+
+func minFakeTCPCoreVersionForOS(goos string) string {
+	switch goos {
+	case "darwin":
+		return "313.70"
+	case "linux", "windows":
+		return "312.25"
+	default:
+		return ""
+	}
+}
+
+func minFakeTCPCoreVersion() string {
+	return minFakeTCPCoreVersionForOS(runtime.GOOS)
 }
 
 func ghLatest(repo string) string {
@@ -121,6 +173,8 @@ func installCore(ver string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
+	chownToSudoUser(dataDir())
+	chownToSudoUser(filepath.Dir(dst))
 	tmpNew := dst + ".new"
 	os.Remove(tmpNew)
 
@@ -172,6 +226,7 @@ func installCore(ver string) error {
 		}
 		return errors.New("下载的 yamabiko 二进制无法运行，已回退")
 	} else {
+		chownToSudoUser(dst)
 		if hadOld {
 			_ = os.Remove(oldPath)
 		}

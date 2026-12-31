@@ -26,6 +26,7 @@ type Node struct {
 	ObfsPrefix string   `json:"obfs_prefix,omitempty"` // tls / none
 	Look       string   `json:"look,omitempty"`        // "" / quic / tls
 	SNI        string   `json:"sni,omitempty"`
+	Hello      string   `json:"hello,omitempty"`       // "" / browser
 	Via        string   `json:"via,omitempty"`
 }
 
@@ -55,7 +56,7 @@ func dataDir() string {
 	if v := strings.TrimSpace(os.Getenv("TSUBASA_CLI_HOME")); v != "" {
 		return v
 	}
-	home, err := os.UserHomeDir()
+	home, err := effectiveUserHomeDir()
 	if err != nil {
 		return ".tsubasa-cli"
 	}
@@ -87,9 +88,11 @@ func loadState() *State {
 }
 
 func (s *State) save() error {
-	if err := os.MkdirAll(dataDir(), 0700); err != nil {
+	dir := dataDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	chownToSudoUser(dir)
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -98,14 +101,21 @@ func (s *State) save() error {
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
+	chownToSudoUser(dir)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	chownToSudoUser(path)
+	return nil
 }
 
 func (s *State) activeNode() (*Node, int) {
@@ -149,13 +159,32 @@ func (n Node) Host() string {
 	return h
 }
 
+func (n Node) EffectiveTransport() string {
+	if n.Transport == "" {
+		return "udp"
+	}
+	return n.Transport
+}
+
+func (n Node) NeedsFakeTCP() bool {
+	return n.Transport == "faketcp" || n.Transport == "faketcp-auto"
+}
+
 func (n Node) Summary() string {
 	mode := "直连无混淆"
 	switch {
 	case n.Look == "quic":
-		mode = "quic 偷站 (" + n.SNI + ")"
+		if n.SNI != "" {
+			mode = "quic 偷站 (" + n.SNI + ")"
+		} else {
+			mode = "quic 偷站 (自动选站)"
+		}
 	case n.Look == "tls":
-		mode = "tls 偷站 (" + n.SNI + ")"
+		if n.SNI != "" {
+			mode = "tls 偷站 (" + n.SNI + ")"
+		} else {
+			mode = "tls 偷站 (自动选站)"
+		}
 	case n.Obfs:
 		p := n.ObfsPrefix
 		if p == "" {
@@ -163,11 +192,7 @@ func (n Node) Summary() string {
 		}
 		mode = "obfs=" + p
 	}
-	tp := n.Transport
-	if tp == "" {
-		tp = "udp"
-	}
-	return fmt.Sprintf("%s  [%s | %s]", n.Server, tp, mode)
+	return fmt.Sprintf("%s  [%s | %s]", n.Server, n.EffectiveTransport(), mode)
 }
 
 // ParseURI 解析 tsubasa:// 分享链接，校验规则与官方 yamabiko 保持一致
@@ -220,14 +245,15 @@ func ParseURI(raw string) (Node, error) {
 	obfsOn := obfsPrefix != "" && obfsPrefix != "none"
 	look := strings.ToLower(strings.TrimSpace(q.Get("look")))
 	sni := strings.TrimSpace(q.Get("sni"))
+	hello := strings.ToLower(strings.TrimSpace(q.Get("hello")))
+	if hello != "browser" {
+		hello = ""
+	}
 	via := strings.TrimSpace(q.Get("via"))
 
 	switch look {
 	case "":
 	case "quic":
-		if sni == "" {
-			return Node{}, errors.New("look=quic 缺少 sni 参数")
-		}
 		if tp != "udp" && tp != "faketcp-auto" {
 			return Node{}, fmt.Errorf("look=quic 不能搭配 transport=%s", tp)
 		}
@@ -235,9 +261,6 @@ func ParseURI(raw string) (Node, error) {
 			return Node{}, errors.New("look=quic 与 obfs 不能同时设置")
 		}
 	case "tls":
-		if sni == "" {
-			return Node{}, errors.New("look=tls 缺少 sni 参数")
-		}
 		if tp != "tcp" && tp != "faketcp" {
 			return Node{}, fmt.Errorf("look=tls 不能搭配 transport=%s", tp)
 		}
@@ -273,6 +296,7 @@ func ParseURI(raw string) (Node, error) {
 		ObfsPrefix: obfsPrefix,
 		Look:       look,
 		SNI:        sni,
+		Hello:      hello,
 		Via:        via,
 	}, nil
 }
@@ -350,10 +374,7 @@ func RenderYamabikoTOML(n Node, cfg Settings) string {
 	fmt.Fprintf(&b, "password     = %s\n", strconv.Quote(n.Password))
 	fmt.Fprintf(&b, "exits        = [%s]\n", strconv.Quote(exitLabel+"="+n.Server))
 	fmt.Fprintf(&b, "socks-listen = %s\n", strconv.Quote(cfg.ListenAddr))
-	tp := n.Transport
-	if tp == "" {
-		tp = "udp"
-	}
+	tp := n.EffectiveTransport()
 	if tp != "udp" {
 		fmt.Fprintf(&b, "transport    = %s\n", strconv.Quote(tp))
 	}
@@ -373,7 +394,9 @@ func RenderYamabikoTOML(n Node, cfg Settings) string {
 	}
 	if n.Look != "" {
 		fmt.Fprintf(&b, "look         = %s\n", strconv.Quote(n.Look))
-		fmt.Fprintf(&b, "look-name    = %s\n", strconv.Quote(n.SNI))
+		if sni := strings.TrimSpace(n.SNI); sni != "" {
+			fmt.Fprintf(&b, "look-name    = %s\n", strconv.Quote(sni))
+		}
 	}
 	b.WriteString("\n[fec]\n")
 	if cfg.FEC {

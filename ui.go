@@ -73,6 +73,28 @@ func choose(items []string, def int) int {
 	}
 }
 
+func isCharDevice(f *os.File, devNull os.FileInfo) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	if fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	if devNull != nil && os.SameFile(fi, devNull) {
+		return false
+	}
+	return true
+}
+
+func isInteractiveTTY() bool {
+	devNull, _ := os.Stat(os.DevNull)
+	return isCharDevice(os.Stdin, devNull) && isCharDevice(os.Stderr, devNull)
+}
+
 func pause() {
 	fmt.Fprint(os.Stderr, "按回车继续...")
 	readLine()

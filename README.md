@@ -93,6 +93,17 @@ tsb uninstall                # 彻底卸载客户端、核心与配置
 
 首次启动会自动拉取对应系统的官方 `yamabiko` 二进制。节点、日志、配置和核心都放在用户主目录下的 `.tsubasa-cli`，可通过环境变量 `TSUBASA_CLI_HOME` 修改。
 
+### Fake-TCP 模式说明
+
+客户端已支持 `transport=faketcp`（如 `tsubasa://...@ip:port?transport=faketcp&look=tls&sni=www.fastly.com&hello=browser`）与 `transport=faketcp-auto` 链接（同时兼容 `313.33+` 不带 `sni` 的自动选站链接）。因为 Fake-TCP 需要构造原始 TCP 报文或加载抓包驱动，各系统要求如下：
+
+- **macOS**：要求官方 `yamabiko >= 313.70` 且以 `root` 权限运行；普通用户执行 `tsb start` 会在交互终端下询问并自动通过 `sudo` 提权启动（仍读写当前用户的 `~/.tsubasa-cli`）。
+- **Linux**：要求官方 `yamabiko >= 312.25`，需要 `root` 权限（`tsb start` 支持交互自动询问 `sudo`）或给核心授权免 `sudo` 运行：
+  ```sh
+  sudo setcap cap_net_raw,cap_net_admin+ep ~/.tsubasa-cli/bin/yamabiko
+  ```
+- **Windows（仅 `amd64`）**：要求官方 `yamabiko >= 312.25`，需从官网下载 WHQL 签名的 `WinDivert 2.2+`，将 `WinDivert.dll` 与 `WinDivert64.sys` 放进 `%USERPROFILE%\.tsubasa-cli\bin\`（与 `yamabiko.exe` 同级），并以管理员身份运行终端后再执行 `tsb start`（注意可能与部分内核级游戏反作弊驱动冲突）。
+
 ## 一键配置第三方客户端（sing-box / Clash / v2rayN）
 
 `tsb` 只在本地 `127.0.0.1:1080` 提供 SOCKS5 和 HTTP 混合代理，本身不做分流。现在可以直接用 `tsb setup` 给 **sing-box**、**Clash / Clash Verge / mihomo** 和 **v2rayN** 做一键配置，每款都支持两条路径：
