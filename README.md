@@ -10,13 +10,13 @@
 要求 Linux VPS、root 登录且宿主机开启 `/dev/net/tun`，支持 amd64 和 arm64。已在 Debian 和 Ubuntu 实测，脚本也适配 CentOS、Alma、Rocky 和 Alpine，详情见下方实测范围。
 
 ```sh
-curl -fsSL https://github.com/byJoey/tsubasactl/releases/latest/download/server.sh | sh -s -- install
+curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | sh -s -- install
 ```
 
 Alpine 默认没有 curl，换成 wget：
 
 ```sh
-wget -qO- https://github.com/byJoey/tsubasactl/releases/latest/download/server.sh | sh -s -- install
+wget -qO- https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | sh -s -- install
 ```
 
 装完后会输出 `tsubasa://` 分享链接以及 `yamabiko.toml` 的代理模式和全局 TUN 模式两套配置模板，一并存放在权限为 `0600` 的 `/etc/tsubasa/client.txt`。同时脚本会安装到 `/usr/local/bin/tsb`，平时直接敲命令管理：
@@ -38,7 +38,7 @@ tsb uninstall              # 彻底卸载并清理防火墙与分流规则
 非交互安装需要把环境变量写在管道右侧 `sh` 前面。`TSUBASA_LOOK` 可选 `quic` 或 `obfs`，`TSUBASA_MODE` 可选 `direct` 或 `mapped`，`TSUBASA_TAIL_REPAIR` 填 `0` 可关闭尾包修复省流量：
 
 ```sh
-curl -fsSL https://github.com/byJoey/tsubasactl/releases/latest/download/server.sh | \
+curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | \
   TSUBASA_LOOK=quic TSUBASA_PORT=25000 TSUBASA_MODE=direct sh -s -- install
 ```
 
@@ -68,14 +68,14 @@ tsb route off                           # 关闭服务端分流（清规则停�
 ### macOS 与 Linux
 
 ```sh
-curl -fsSL https://github.com/byJoey/tsubasactl/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/install.sh | sh
 ```
 
 脚本按系统架构从 Releases 下载 `tsb`，不需要 root，依次尝试装进 `/opt/homebrew/bin` 或 `/usr/local/bin`，均不可写时落到 `~/.local/bin` 并在不在 `PATH` 时给出提示。升级 `tsb` 本身重跑这条命令即可。
 
 ### Windows
 
-到 [Releases](https://github.com/byJoey/tsubasactl/releases/latest) 下载 `tsb-windows-amd64.exe`，可改名为 `tsb.exe` 后在 PowerShell 里运行。Windows 版本目前属于实验性构建，暂未在真机完成实测。
+到 [Releases](https://github.com/guowanghushifu/tsubasactl/releases/latest) 下载 `tsb-windows-amd64.exe`，可改名为 `tsb.exe` 后在 PowerShell 里运行。Windows 版本目前属于实验性构建，暂未在真机完成实测。
 
 ### 常用命令
 

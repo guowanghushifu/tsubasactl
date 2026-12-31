@@ -15,7 +15,7 @@ ROUTE_BIN="/usr/local/libexec/tsubasa-route"
 SVC_NAME="tsubasa-tun"
 TSB_GROUP="tsubasa"
 TS_REPO="AFK-in-RL/tsubasa"
-RELEASE_BASE="https://github.com/byJoey/tsubasactl/releases/latest/download"
+RELEASE_BASE="https://github.com/guowanghushifu/tsubasactl/releases/latest/download"
 SCRIPT_URL="${RELEASE_BASE}/server.sh"
 FW_TAG="tsubasa-allow"
 
