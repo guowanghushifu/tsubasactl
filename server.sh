@@ -183,6 +183,70 @@ ts_version() {
 	fi
 }
 
+ts_ver_gt_312_25() {
+	_v=$(ts_version)
+	[ -n "$_v" ] || return 1
+	printf '%s\n' "$_v" | awk '{
+		v = $0
+		sub(/^v/, "", v)
+		if (match(v, /^[0-9]+/)) {
+			maj = substr(v, RSTART, RLENGTH) + 0
+			rest = substr(v, RLENGTH + 1)
+			min = 0
+			if (substr(rest, 1, 1) == ".") {
+				rest = substr(rest, 2)
+				if (match(rest, /^[0-9]+/)) {
+					min = substr(rest, RSTART, RLENGTH) + 0
+				}
+			}
+			if (maj > 312 || (maj == 312 && min > 25)) exit 0
+		}
+		exit 1
+	}'
+}
+
+parse_transport_val() {
+	case "${1:-}" in
+		udp|UDP) printf 'udp' ;;
+		faketcp|fake-tcp|FAKETCP|FAKE-TCP) printf 'faketcp' ;;
+		auto|AUTO|both|dual|faketcp-auto|FAKETCP-AUTO) printf 'auto' ;;
+		*) return 1 ;;
+	esac
+}
+
+transport_uses_udp() {
+	[ "$TS_TRANSPORT" = "udp" ] || [ "$TS_TRANSPORT" = "auto" ]
+}
+
+transport_uses_tcp() {
+	[ "$TS_TRANSPORT" = "faketcp" ] || [ "$TS_TRANSPORT" = "auto" ]
+}
+
+proto_label() {
+	case "$TS_TRANSPORT" in
+		faketcp) printf 'TCP' ;;
+		auto) printf 'UDP+TCP' ;;
+		*) printf 'UDP' ;;
+	esac
+}
+
+transport_label() {
+	case "$TS_TRANSPORT" in
+		faketcp) printf 'Fake-TCP' ;;
+		auto) printf 'UDP + Fake-TCP (auto)' ;;
+		*) printf 'UDP' ;;
+	esac
+}
+
+normalize_look_for_transport() {
+	[ "$TS_LOOK" = "obfs" ] && return 0
+	if [ "$TS_TRANSPORT" = "faketcp" ]; then
+		TS_LOOK="tls"
+	else
+		TS_LOOK="quic"
+	fi
+}
+
 load_meta() {
 	TS_PORT=""
 	TS_PORT_END="0"
@@ -192,6 +256,7 @@ load_meta() {
 	TS_TUN_ADDR=""
 	TS_IP4=""
 	TS_IP6=""
+	TS_TRANSPORT="udp"
 	TS_LOOK="quic"
 	TS_LOOK_SITE=""
 	TS_MAX_RATE=""
@@ -200,8 +265,14 @@ load_meta() {
 		# shellcheck disable=SC1090
 		. "$META_FILE"
 	fi
+	if _tr=$(parse_transport_val "${TS_TRANSPORT:-udp}" 2>/dev/null); then
+		TS_TRANSPORT="$_tr"
+	else
+		TS_TRANSPORT="udp"
+	fi
 	[ -n "$TS_LOOK" ] || TS_LOOK="obfs"
 	[ -n "$TS_TAIL_REPAIR" ] || TS_TAIL_REPAIR="1"
+	normalize_look_for_transport
 }
 
 save_meta() {
@@ -216,13 +287,14 @@ TS_PASSWORD='$TS_PASSWORD'
 TS_TUN_ADDR='$TS_TUN_ADDR'
 TS_IP4='$TS_IP4'
 TS_IP6='$TS_IP6'
+TS_TRANSPORT='$TS_TRANSPORT'
 TS_LOOK='$TS_LOOK'
 TS_LOOK_SITE='$TS_LOOK_SITE'
 TS_MAX_RATE='$TS_MAX_RATE'
 TS_TAIL_REPAIR='$TS_TAIL_REPAIR'
 EOF
 	chmod 600 "$META_FILE.tmp"
-	mv "$META_FILE.tmp" "$META_FILE"
+	mv -f "$META_FILE.tmp" "$META_FILE"
 }
 
 rand_pass() {
@@ -287,37 +359,19 @@ proc_files_for() {
 	printf '%s' "$_fs"
 }
 
-sock_port_busy() {
+sock_port_inodes() {
 	_proto=$1
 	_p=$2
-	_slo=${3:-0}
-	_shi=${4:-0}
-	if [ "$_slo" -gt 0 ] && [ "$_p" -ge "$_slo" ] && [ "$_p" -le "$_shi" ]; then
-		return 1
-	fi
 	_fs=$(proc_files_for "$_proto")
-	[ -n "$_fs" ] || return 1
+	[ -n "$_fs" ] || return 0
 	_st="07"
 	[ "$_proto" = "tcp" ] && _st="0A"
 	_hex=$(printf '%04X' "$_p")
 	# shellcheck disable=SC2086
-	awk -v h=":$_hex" -v st="$_st" 'FNR>1 && $4==st && index(toupper($2), h) == length($2)-length(h)+1 { found=1; exit } END { exit !found }' $_fs 2>/dev/null
+	awk -v h=":$_hex" -v st="$_st" 'FNR>1 && $4==st && index(toupper($2), h) == length($2)-length(h)+1 { print $10 }' $_fs 2>/dev/null
 }
 
-udp_port_busy() { sock_port_busy udp "$1" "${2:-0}" "${3:-0}"; }
-tcp_port_busy() { sock_port_busy tcp "$1" "${2:-0}" "${3:-0}"; }
-
-sock_port_ours() {
-	_proto=$1
-	_p=$2
-	_fs=$(proc_files_for "$_proto")
-	[ -n "$_fs" ] || return 1
-	_st="07"
-	[ "$_proto" = "tcp" ] && _st="0A"
-	_hex=$(printf '%04X' "$_p")
-	# shellcheck disable=SC2086
-	_inodes=$(awk -v h=":$_hex" -v st="$_st" 'FNR>1 && $4==st && index(toupper($2), h) == length($2)-length(h)+1 { print $10 }' $_fs 2>/dev/null)
-	[ -n "$_inodes" ] || return 1
+our_socket_inodes() {
 	for _pid in /proc/[0-9]*; do
 		[ -r "$_pid/cmdline" ] || continue
 		_cmd=$(tr '\0' ' ' < "$_pid/cmdline" 2>/dev/null || true)
@@ -325,14 +379,56 @@ sock_port_ours() {
 			*"$CONF_FILE"*)
 				for _fd in "$_pid"/fd/*; do
 					_lnk=$(readlink "$_fd" 2>/dev/null || true)
-					for _in in $_inodes; do
-						if [ "$_lnk" = "socket:[$_in]" ]; then
-							return 0
-						fi
-					done
+					case "$_lnk" in
+						socket:\[*\])
+							_in=${_lnk#socket:[}
+							_in=${_in%]}
+							[ -n "$_in" ] && printf '%s\n' "$_in"
+							;;
+					esac
 				done
 				;;
 		esac
+	done
+}
+
+sock_port_busy() {
+	_proto=$1
+	_p=$2
+	_inodes=$(sock_port_inodes "$_proto" "$_p")
+	[ -n "$_inodes" ] || return 1
+	_ours=$(our_socket_inodes)
+	for _in in $_inodes; do
+		_matched=0
+		for _own in $_ours; do
+			if [ "$_in" = "$_own" ]; then
+				_matched=1
+				break
+			fi
+		done
+		if [ "$_matched" = "0" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+udp_port_busy() { sock_port_busy udp "$1"; }
+tcp_port_busy() { sock_port_busy tcp "$1"; }
+
+sock_port_ours() {
+	_proto=$1
+	_p=$2
+	_inodes=$(sock_port_inodes "$_proto" "$_p")
+	[ -n "$_inodes" ] || return 1
+	_ours=$(our_socket_inodes)
+	[ -n "$_ours" ] || return 1
+	for _in in $_inodes; do
+		for _own in $_ours; do
+			if [ "$_in" = "$_own" ]; then
+				return 0
+			fi
+		done
 	done
 	return 1
 }
@@ -340,17 +436,52 @@ sock_port_ours() {
 udp_port_ours() { sock_port_ours udp "$1"; }
 tcp_port_ours() { sock_port_ours tcp "$1"; }
 
-free_udp_block() {
+port_busy_for_transport() {
+	_p=$1
+	_tr=${2:-$TS_TRANSPORT}
+	case "$_tr" in
+		udp) udp_port_busy "$_p" ;;
+		faketcp) tcp_port_busy "$_p" ;;
+		auto) udp_port_busy "$_p" || tcp_port_busy "$_p" ;;
+		*) udp_port_busy "$_p" ;;
+	esac
+}
+
+port_busy_reason() {
+	_p=$1
+	_tr=${2:-$TS_TRANSPORT}
+	case "$_tr" in
+		udp) printf 'UDP %s' "$_p" ;;
+		faketcp) printf 'TCP %s' "$_p" ;;
+		auto)
+			_ub=0
+			_tb=0
+			udp_port_busy "$_p" && _ub=1
+			tcp_port_busy "$_p" && _tb=1
+			if [ "$_ub" = "1" ] && [ "$_tb" = "1" ]; then
+				printf 'UDP/TCP %s' "$_p"
+			elif [ "$_tb" = "1" ]; then
+				printf 'TCP %s' "$_p"
+			elif [ "$_ub" = "1" ]; then
+				printf 'UDP %s' "$_p"
+			else
+				printf 'UDP/TCP %s' "$_p"
+			fi
+			;;
+		*) printf 'UDP %s' "$_p" ;;
+	esac
+}
+
+free_port_block() {
 	_width=$1
-	_slo=${2:-0}
-	_shi=${3:-0}
+	_tr=${2:-$TS_TRANSPORT}
 	_i=0
 	while [ "$_i" -lt 60 ]; do
 		_a=$(rand_num 20000 $((60000 - _width)))
 		_clash=0
 		_p=$_a
 		while [ "$_p" -lt $((_a + _width)) ]; do
-			if udp_port_busy "$_p" "$_slo" "$_shi"; then
+			if port_busy_for_transport "$_p" "$_tr"; then
 				_clash=1
 				break
 			fi
@@ -369,15 +500,14 @@ free_udp_block() {
 calc_range_end() {
 	_start=$1
 	_mode=$2
-	_slo=${3:-0}
-	_shi=${4:-0}
+	_tr=${3:-$TS_TRANSPORT}
 	if [ "$_mode" = "mapped" ] || [ "$_start" -lt 1024 ] || [ $((_start + 7)) -gt 65535 ]; then
 		printf '0'
 		return 0
 	fi
 	_p=$((_start + 1))
 	while [ "$_p" -le $((_start + 7)) ]; do
-		if udp_port_busy "$_p" "$_slo" "$_shi"; then
+		if port_busy_for_transport "$_p" "$_tr"; then
 			printf '0'
 			return 0
 		fi
@@ -520,16 +650,18 @@ write_service() {
 	if [ "$INIT_SYS" = "systemd" ]; then
 		cat > "/etc/systemd/system/${SVC_NAME}.service" <<EOF
 [Unit]
-Description=Tsubasa UDP tunnel gateway
+Description=Tsubasa tunnel gateway
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Group=${TSB_GROUP}
 ExecStart=${BIN_PATH} -config ${CONF_FILE}
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3
-TimeoutStopSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=20
 LimitNOFILE=1048576
 
 [Install]
@@ -723,6 +855,19 @@ fw_open_proto() {
 fw_open_udp() { fw_open_proto "$1" udp; }
 fw_open_tcp() { fw_open_proto "$1" tcp; }
 
+fw_open_ports() {
+	_spec="$TS_PORT"
+	if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
+		_spec="${TS_PORT}:${TS_PORT_END}"
+	fi
+	if transport_uses_udp; then
+		fw_open_udp "$_spec"
+	fi
+	if transport_uses_tcp; then
+		fw_open_tcp "$_spec"
+	fi
+}
+
 fw_cleanup() {
 	for _fam in "iptables:iptables-restore:/etc/iptables/rules.v4" "ip6tables:ip6tables-restore:/etc/iptables/rules.v6"; do
 		_bin=${_fam%%:*}
@@ -762,6 +907,7 @@ listen_spec() {
 }
 
 write_config() {
+	normalize_look_for_transport
 	mkdir -p "$CONF_DIR"
 	chmod 700 "$CONF_DIR"
 	_ls=$(listen_spec)
@@ -769,16 +915,18 @@ write_config() {
 		printf 'mode = "server"\n'
 		printf 'listen = "%s"\n' "$_ls"
 		printf 'tun-addr = "%s"\n' "$TS_TUN_ADDR"
+		printf 'transport = "%s"\n' "$TS_TRANSPORT"
 		printf 'gateway = true\n'
 		printf 'streams = true\n'
 		printf 'fec = true\n'
 		printf 'multi = true\n'
-		if [ "$TS_LOOK" = "quic" ]; then
-			printf 'look = "quic"\n'
-			printf 'look-site = "%s:443"\n' "$TS_LOOK_SITE"
+		if [ "$TS_LOOK" = "quic" ] || [ "$TS_LOOK" = "tls" ]; then
+			printf 'look = "%s"\n' "$TS_LOOK"
+			if [ -n "$TS_LOOK_SITE" ]; then
+				printf 'look-site = "%s:443"\n' "$TS_LOOK_SITE"
+			fi
 		else
 			printf 'obfs = true\n'
-			printf 'obfs-prefix = "tls"\n'
 		fi
 		if [ -n "$TS_MAX_RATE" ]; then
 			printf 'max-rate = "%s"\n' "$TS_MAX_RATE"
@@ -789,33 +937,49 @@ write_config() {
 		printf 'password = "%s"\n' "$TS_PASSWORD"
 	} > "$CONF_FILE.tmp"
 	chmod 600 "$CONF_FILE.tmp"
+	if [ -x "$BIN_PATH" ] && "$BIN_PATH" -h 2>&1 | grep -q -- '-check'; then
+		if ! _chk=$("$BIN_PATH" -config "$CONF_FILE.tmp" -check 2>&1); then
+			rm -f "$CONF_FILE.tmp"
+			die "生成的服务端配置校验未通过：$_chk"
+		fi
+	fi
 	mv -f "$CONF_FILE.tmp" "$CONF_FILE"
 }
 
 apply_service() {
-	save_meta
+	normalize_look_for_transport
 	write_config
+	save_meta
 	write_service
 	svc_enable
 	svc_do restart
 
 	_i=0
-	while [ "$_i" -lt 20 ]; do
+	while [ "$_i" -lt 30 ]; do
 		_ok=1
-		if ! udp_port_ours "$TS_PORT"; then
-			_ok=0
-		elif [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ] && ! udp_port_ours "$TS_PORT_END"; then
-			_ok=0
+		if transport_uses_udp; then
+			if ! udp_port_ours "$TS_PORT"; then
+				_ok=0
+			elif [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ] && ! udp_port_ours "$TS_PORT_END"; then
+				_ok=0
+			fi
+		fi
+		if [ "$_ok" = "1" ] && transport_uses_tcp; then
+			if ! tcp_port_ours "$TS_PORT"; then
+				_ok=0
+			elif [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ] && ! tcp_port_ours "$TS_PORT_END"; then
+				_ok=0
+			fi
 		fi
 		if [ "$_ok" = "1" ]; then
-			ok "服务已运行"
+			ok "服务已运行（$(transport_label)）"
 			return 0
 		fi
 		_i=$((_i + 1))
 		sleep 0.3 2>/dev/null || sleep 1
 	done
 	svc_log 30 0
-	die "端口没起来（UDP ${TS_PORT}），请看上面的日志"
+	die "端口没起来（$(proto_label) $(listen_spec | tr -d ':')），请看上面的日志"
 }
 
 # ── 客户端配置输出 ────────────────────────────────────
@@ -834,73 +998,153 @@ show_info() {
 		warn "还没安装 Tsubasa"
 		return
 	fi
+	normalize_look_for_transport
 	_host=$(hostname 2>/dev/null | cut -d. -f1 || printf 'vps')
 	[ -z "$_host" ] && _host="vps"
 	_hp=$(format_host_port "$TS_PUB_PORT")
 
-	if [ "$TS_LOOK" = "quic" ]; then
-		_uri="tsubasa://${TS_PASSWORD}@${_hp}?look=quic&sni=${TS_LOOK_SITE}#${_host}-Tsubasa"
-		_mode_tip="伪装模式：quic 偷站（回落 ${TS_LOOK_SITE}:443，消除 50 包建连特征）"
-		_socks_wire=$(cat <<EOF
-look      = "quic"
-look-name = "${TS_LOOK_SITE}"
-EOF
-)
-	else
-		_uri="tsubasa://${TS_PASSWORD}@${_hp}?obfs=tls#${_host}-Tsubasa"
-		_mode_tip="伪装模式：obfs 混淆（obfs-prefix = tls）"
-		_socks_wire=$(cat <<'EOF'
-[obfs]
-enabled = true
-prefix  = "tls"
-EOF
-)
+	_hello_q=""
+	if ts_ver_gt_312_25; then
+		_hello_q="&hello=browser"
 	fi
+	_sni_q=""
+	if [ -n "$TS_LOOK_SITE" ]; then
+		_sni_q="&sni=${TS_LOOK_SITE}"
+	fi
+	_site_label="${TS_LOOK_SITE:-自动选站}"
 
-	_range_tip="监听端口：UDP ${TS_PORT}（单端口）"
-	if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
-		_range_tip="监听范围：UDP ${TS_PORT}-${TS_PORT_END}（客户端填首端口 ${TS_PUB_PORT} 会自动发现其余端口）"
-	fi
+	_uri_udp=""
+	_uri_ftcp=""
+	case "$TS_TRANSPORT" in
+		faketcp)
+			if [ "$TS_LOOK" = "tls" ]; then
+				_uri="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp&look=tls${_sni_q}${_hello_q}#${_host}-Tsubasa-FakeTCP"
+				_mode_tip="传输模式：Fake-TCP   伪装：tls 偷站（回落 ${_site_label}）"
+			else
+				_uri="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp&obfs=tls#${_host}-Tsubasa-FakeTCP"
+				_mode_tip="传输模式：Fake-TCP   伪装：obfs 混淆（obfs-prefix = tls）"
+			fi
+			if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
+				_range_tip="监听范围：TCP ${TS_PORT}-${TS_PORT_END}（Fake-TCP，客户端填首端口 ${TS_PUB_PORT}）"
+			else
+				_range_tip="监听端口：TCP ${TS_PORT}（Fake-TCP 单端口）"
+			fi
+			;;
+		auto)
+			if [ "$TS_LOOK" = "quic" ]; then
+				_uri="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp-auto&look=quic${_sni_q}${_hello_q}#${_host}-Tsubasa-Auto"
+				_uri_udp="tsubasa://${TS_PASSWORD}@${_hp}?look=quic${_sni_q}${_hello_q}#${_host}-Tsubasa-UDP"
+				_uri_ftcp="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp&look=tls${_sni_q}${_hello_q}#${_host}-Tsubasa-FakeTCP"
+				_mode_tip="传输模式：UDP + Fake-TCP 双模（auto）   伪装：quic（UDP）/ tls（Fake-TCP），回落 ${_site_label}"
+			else
+				_uri="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp-auto&obfs=tls#${_host}-Tsubasa-Auto"
+				_uri_udp="tsubasa://${TS_PASSWORD}@${_hp}?obfs=tls#${_host}-Tsubasa-UDP"
+				_uri_ftcp="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp&obfs=tls#${_host}-Tsubasa-FakeTCP"
+				_mode_tip="传输模式：UDP + Fake-TCP 双模（auto）   伪装：obfs 混淆（obfs-prefix = tls）"
+			fi
+			if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
+				_range_tip="监听范围：UDP+TCP ${TS_PORT}-${TS_PORT_END}（双模，客户端填首端口 ${TS_PUB_PORT}）"
+			else
+				_range_tip="监听端口：UDP+TCP ${TS_PORT}（双模单端口）"
+			fi
+			;;
+		*)
+			if [ "$TS_LOOK" = "quic" ]; then
+				_uri="tsubasa://${TS_PASSWORD}@${_hp}?look=quic${_sni_q}${_hello_q}#${_host}-Tsubasa"
+				_mode_tip="传输模式：UDP   伪装：quic 偷站（回落 ${_site_label}，消除 50 包建连特征）"
+			else
+				_uri="tsubasa://${TS_PASSWORD}@${_hp}?obfs=tls#${_host}-Tsubasa"
+				_mode_tip="传输模式：UDP   伪装：obfs 混淆（obfs-prefix = tls）"
+			fi
+			if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
+				_range_tip="监听范围：UDP ${TS_PORT}-${TS_PORT_END}（客户端填首端口 ${TS_PUB_PORT} 会自动发现其余端口）"
+			else
+				_range_tip="监听端口：UDP ${TS_PORT}（单端口）"
+			fi
+			;;
+	esac
+
 	_rate_tip="出口限速：不限"
 	[ -n "$TS_MAX_RATE" ] && _rate_tip="出口限速：${TS_MAX_RATE}"
+	_tun4=${TS_TUN_ADDR%%,*}
 
-	cat > "$INFO_FILE.tmp" <<EOF
-【Tsubasa 分享链接】给 Yamabiko 桌面面板 / TUN 模式导入
-${_uri}
+	{
+		if [ "$TS_TRANSPORT" = "auto" ]; then
+			printf '【Tsubasa 分享链接（双模优先，推荐）】给 Yamabiko 桌面面板 / TUN 模式导入\n'
+			printf '%s\n\n' "$_uri"
+			printf '【纯 UDP 链接】无需 root 权限 / 兼容手机端\n'
+			printf '%s\n\n' "$_uri_udp"
+			printf '【纯 Fake-TCP 链接】UDP 被彻底限速或阻断时用\n'
+			printf '%s\n\n' "$_uri_ftcp"
+		else
+			printf '【Tsubasa 分享链接】给 Yamabiko 桌面面板 / TUN 模式导入\n'
+			printf '%s\n\n' "$_uri"
+		fi
+		printf '%s\n' "$_mode_tip"
+		printf '%s\n' "$_range_tip"
+		printf '隧道网段：%s   %s\n\n' "$TS_TUN_ADDR" "$_rate_tip"
 
-${_mode_tip}
-${_range_tip}
-隧道网段：${TS_TUN_ADDR}   ${_rate_tip}
+		printf '【Yamabiko 本地 SOCKS5/HTTP 代理模式配置】无需管理员权限（Fake-TCP 除外），保存为 yamabiko.toml\n'
+		printf 'password     = "%s"\n' "$TS_PASSWORD"
+		printf 'exits        = ["%s=%s"]\n' "$_host" "$_hp"
+		printf 'socks-listen = "127.0.0.1:1080"\n'
+		printf 'control      = "unix:yamabiko.sock"\n'
+		if [ "$TS_TRANSPORT" = "faketcp" ]; then
+			printf 'transport    = "faketcp"\n'
+		elif [ "$TS_TRANSPORT" = "auto" ]; then
+			printf 'transport    = "faketcp-auto"\n'
+		fi
+		printf 'paths        = 1\n'
+		if [ "$TS_TRANSPORT" = "udp" ]; then
+			printf 'hop          = "10m"\n'
+		fi
+		if [ "$TS_LOOK" = "quic" ] || [ "$TS_LOOK" = "tls" ]; then
+			printf 'look         = "%s"\n' "$TS_LOOK"
+			if [ -n "$TS_LOOK_SITE" ]; then
+				printf 'look-name    = "%s"\n' "$TS_LOOK_SITE"
+			fi
+		else
+			printf '\n[obfs]\n'
+			printf 'enabled = true\n'
+			printf 'prefix  = "tls"\n'
+		fi
+		printf '\n[fec]\n'
+		printf 'enabled = true\n\n'
 
-【Yamabiko 本地 SOCKS5/HTTP 代理模式配置】无需管理员权限，保存为 yamabiko.toml
-password     = "${TS_PASSWORD}"
-exits        = ["${_host}=${_hp}"]
-socks-listen = "127.0.0.1:1080"
-control      = "unix:yamabiko.sock"
-paths        = 1
-hop          = "10m"
-${_socks_wire}
+		printf '【Yamabiko 全局 TUN 模式配置】需要管理员/root 权限，保存为 yamabiko.toml\n'
+		printf 'nodes    = ["%s"]\n' "$_uri"
+		printf 'tun-addr = "%s.2/24"\n' "${_tun4%.*}"
+		printf 'control  = "unix:yamabiko.sock"\n'
+		printf 'paths    = 1\n'
+		if [ "$TS_TRANSPORT" = "udp" ]; then
+			printf 'hop      = "10m"\n'
+		fi
+		printf '\n[fec]\n'
+		printf 'enabled = true\n\n'
 
-[fec]
-enabled = true
-
-【Yamabiko 全局 TUN 模式配置】需要管理员/root 权限，保存为 yamabiko.toml
-nodes    = ["${_uri}"]
-tun-addr = "${TS_TUN_ADDR%.*}.2/24"
-control  = "unix:yamabiko.sock"
-paths    = 1
-hop      = "10m"
-
-[fec]
-enabled = true
-
-说明：
-- 客户端需用 Yamabiko（https://github.com/AFK-in-RL/yamabiko），Clash / v2rayN / 小火箭 / sing-box 暂不支持
-- 配置文件里的 control 用于配合 Yamabiko 桌面图形面板接管核心，hop 每 10 分钟无感换源端口防长流特征
-- 手机端目前暂不可日常使用（无 Android 版，iOS 仅有未实机运行过的未签名 IPA）
-- 上游 Tsubasa 采用 PolyForm Noncommercial 许可，仅限个人非商业使用
-- 云厂商安全组请放行上述 UDP 端口或端口范围
-EOF
+		printf '说明：\n'
+		printf -- '- 客户端需用 Yamabiko（https://github.com/AFK-in-RL/yamabiko），Clash / v2rayN / 小火箭 / sing-box 暂不支持\n'
+		if [ "$TS_TRANSPORT" = "udp" ]; then
+			printf -- '- 配置文件里的 control 用于配合 Yamabiko 桌面图形面板接管核心，hop 每 10 分钟无感换源端口防长流特征\n'
+			printf -- '- 手机端目前暂不可日常使用（无 Android 版，iOS 仅有未实机运行过的未签名 IPA）\n'
+		else
+			printf -- '- 配置文件里的 control 用于配合 Yamabiko 桌面图形面板接管核心\n'
+			printf -- '- Fake-TCP 客户端需 root / 管理员权限：macOS 需 yamabiko >= 313.70 且 sudo 运行；Linux 需 root 或给核心授权 setcap cap_net_raw,cap_net_admin+ep；Windows 需放 WinDivert.dll 与 WinDivert64.sys 且管理员运行\n'
+			if [ "$TS_TRANSPORT" = "auto" ]; then
+				printf -- '- 手机端不支持 Fake-TCP，移动设备或无管理员权限场景请使用上面的「纯 UDP 链接」\n'
+			else
+				printf -- '- 纯 Fake-TCP 模式不支持手机端；若需兼顾移动端可执行 tsb transport auto 开启双模\n'
+			fi
+		fi
+		printf -- '- 上游 Tsubasa 采用 PolyForm Noncommercial 许可，仅限个人非商业使用\n'
+		if [ "$TS_TRANSPORT" = "faketcp" ]; then
+			printf -- '- 云厂商安全组请放行上述 TCP 端口或端口范围\n'
+		elif [ "$TS_TRANSPORT" = "auto" ]; then
+			printf -- '- 云厂商安全组请同时放行上述 UDP 与 TCP 端口或端口范围\n'
+		else
+			printf -- '- 云厂商安全组请放行上述 UDP 端口或端口范围\n'
+		fi
+	} > "$INFO_FILE.tmp"
 	chmod 600 "$INFO_FILE.tmp"
 	mv -f "$INFO_FILE.tmp" "$INFO_FILE"
 
@@ -910,52 +1154,121 @@ EOF
 	info "配置已保存到 $INFO_FILE"
 }
 
-# ── 交互选伪装、端口与参数 ────────────────────────────
+# ── 交互选传输、伪装、端口与参数 ──────────────────────
+has_interactive_input() {
+	[ -t 0 ] || [ -n "$TTY_IN" ]
+}
+
+pick_transport_mode() {
+	if [ -n "${TSUBASA_TRANSPORT:-}" ]; then
+		if ! _tr=$(parse_transport_val "$TSUBASA_TRANSPORT"); then
+			die "TSUBASA_TRANSPORT 只支持 udp、faketcp 或 auto"
+		fi
+		TS_TRANSPORT="$_tr"
+	else
+		_tdef=1
+		case "$TS_TRANSPORT" in
+			faketcp) _tdef=2 ;;
+			auto) _tdef=3 ;;
+		esac
+		info "请选择传输模式："
+		info "1. udp（默认，纯 UDP）：延迟最低、兼容全部设备（含手机端）"
+		info "2. faketcp（纯 Fake-TCP）：伪装 TCP 流量，突破 UDP 限速/阻断（客户端需 root/管理员，不支持手机端）"
+		info "3. auto（UDP + Fake-TCP 双模）：同端口同时监听 UDP 与 Fake-TCP，客户端自动择优回退"
+		while :; do
+			_tp=$(ask "传输模式" "$_tdef")
+			case "$_tp" in
+				1|udp|UDP) TS_TRANSPORT="udp"; break ;;
+				2|faketcp|fake-tcp|FAKETCP|FAKE-TCP) TS_TRANSPORT="faketcp"; break ;;
+				3|auto|AUTO|both|dual|faketcp-auto|FAKETCP-AUTO) TS_TRANSPORT="auto"; break ;;
+				*) warn "请输入 1、2 或 3" ;;
+			esac
+		done
+	fi
+	normalize_look_for_transport
+}
+
 pick_look_mode() {
 	if [ -n "${TSUBASA_LOOK:-}" ]; then
 		case "$TSUBASA_LOOK" in
-			quic|obfs) TS_LOOK="$TSUBASA_LOOK" ;;
-			*) die "TSUBASA_LOOK 只支持 quic 或 obfs" ;;
+			quic|tls|obfs)
+				_want_look="$TSUBASA_LOOK"
+				TS_LOOK="$TSUBASA_LOOK"
+				normalize_look_for_transport
+				if [ "$TS_LOOK" != "$_want_look" ]; then
+					info "transport=${TS_TRANSPORT} 下伪装自动匹配为 look=${TS_LOOK}"
+				fi
+				;;
+			*) die "TSUBASA_LOOK 只支持 quic、tls 或 obfs" ;;
 		esac
 	else
 		_ldef=1
 		[ "$TS_LOOK" = "obfs" ] && _ldef=2
 		info "请选择伪装模式："
-		info "1. quic 偷站（默认，抗墙最强）：伪装 Chrome HTTP/3，消除 50 包建连特征，陌生探测回落真站"
-		info "2. obfs 混淆：纯 UDP 混淆，不依赖外部回落站，适合极低 MTU 线路"
+		case "$TS_TRANSPORT" in
+			faketcp)
+				info "1. tls 偷站（默认，抗墙最强）：伪装浏览器 TLS 握手，陌生探测回落真站"
+				;;
+			auto)
+				info "1. quic/tls 偷站（默认，抗墙最强）：UDP 伪装 HTTP/3，Fake-TCP 伪装 TLS，陌生探测回落真站"
+				;;
+			*)
+				info "1. quic 偷站（默认，抗墙最强）：伪装 Chrome HTTP/3，消除 50 包建连特征，陌生探测回落真站"
+				;;
+		esac
+		info "2. obfs 混淆：不依赖外部回落站，适合极低 MTU 线路"
 		_lp=$(ask "伪装模式" "$_ldef")
 		if [ "$_lp" = "2" ]; then
 			TS_LOOK="obfs"
 		else
-			TS_LOOK="quic"
+			if [ "$TS_TRANSPORT" = "faketcp" ]; then
+				TS_LOOK="tls"
+			else
+				TS_LOOK="quic"
+			fi
 		fi
 	fi
 
-	if [ "$TS_LOOK" = "quic" ]; then
-		if [ -n "${TSUBASA_LOOK_SITE:-}" ]; then
-			TS_LOOK_SITE="${TSUBASA_LOOK_SITE%:*}"
+	if [ "$TS_LOOK" = "quic" ] || [ "$TS_LOOK" = "tls" ]; then
+		if [ -n "${TSUBASA_LOOK_SITE+x}" ]; then
+			case "$TSUBASA_LOOK_SITE" in
+				""|auto|AUTO|none|NONE) TS_LOOK_SITE="" ;;
+				*) TS_LOOK_SITE="${TSUBASA_LOOK_SITE%:*}" ;;
+			esac
 		else
 			_sdef="${TS_LOOK_SITE:-$(pick_default_look_site)}"
-			_site=$(ask "回落目标站域名（需支持 HTTP/3 且国内未墙，勿填 Cloudflare 站点，回车用推荐）" "$_sdef")
-			TS_LOOK_SITE="${_site%:*}"
+			_site=$(ask "回落目标站域名（需支持 HTTP/3 且国内未墙，勿填 Cloudflare 站点，填 auto 由客户端自动选站，回车用推荐）" "$_sdef")
+			case "$_site" in
+				""|auto|AUTO|none|NONE) TS_LOOK_SITE="" ;;
+				*) TS_LOOK_SITE="${_site%:*}" ;;
+			esac
 		fi
-		[ -n "$TS_LOOK_SITE" ] || TS_LOOK_SITE="www.bing.com"
 	else
 		TS_LOOK_SITE=""
 	fi
 }
 
 pick_port_and_mode() {
-	_old_lo=${1:-0}
-	_old_hi=${2:-0}
-	_def_port=${3:-}
-	[ -n "$_def_port" ] || _def_port=$(free_udp_block 8 "$_old_lo" "$_old_hi")
+	_old_port=${1:-}
+	_def_port="$_old_port"
+	if [ -z "$_def_port" ] || port_busy_for_transport "$_def_port" "$TS_TRANSPORT"; then
+		_def_port=$(free_port_block 8 "$TS_TRANSPORT")
+	fi
 
 	if [ -n "${TSUBASA_PORT:-}" ]; then
 		_port="$TSUBASA_PORT"
+		case "$_port" in
+			''|*[!0-9]*) die "TSUBASA_PORT 必须是 1-65535 的数字" ;;
+		esac
+		if [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ]; then
+			die "TSUBASA_PORT 范围是 1-65535"
+		fi
+		if port_busy_for_transport "$_port" "$TS_TRANSPORT"; then
+			die "$(port_busy_reason "$_port" "$TS_TRANSPORT") 已被其他程序占用，请换一个端口"
+		fi
 	else
 		while :; do
-			_port=$(ask "Tsubasa 监听首端口（UDP，回车用随机高位 8 连端口；填 443 则走单端口）" "$_def_port")
+			_port=$(ask "Tsubasa 监听首端口（$(proto_label)，回车用随机高位 8 连端口；填 443 则走单端口）" "$_def_port")
 			case "$_port" in
 				''|*[!0-9]*) warn "请输入 1-65535 的数字"; continue ;;
 			esac
@@ -963,8 +1276,8 @@ pick_port_and_mode() {
 				warn "端口范围是 1-65535"
 				continue
 			fi
-			if udp_port_busy "$_port" "$_old_lo" "$_old_hi"; then
-				warn "UDP $_port 已被占用，换一个"
+			if port_busy_for_transport "$_port" "$TS_TRANSPORT"; then
+				warn "$(port_busy_reason "$_port" "$TS_TRANSPORT") 已被占用，换一个"
 				continue
 			fi
 			break
@@ -972,14 +1285,17 @@ pick_port_and_mode() {
 	fi
 
 	if [ -n "${TSUBASA_MODE:-}" ]; then
-		_mode="$TSUBASA_MODE"
+		case "$TSUBASA_MODE" in
+			direct|mapped) _mode="$TSUBASA_MODE" ;;
+			*) die "TSUBASA_MODE 只支持 direct 或 mapped" ;;
+		esac
 	elif [ -n "$TS_IP4" ] && has_local_ip "$TS_IP4" && [ "$TS_PORT_MODE" != "mapped" ]; then
 		_mode="direct"
 	else
 		_mdef=1
 		[ "$TS_PORT_MODE" = "mapped" ] && _mdef=2
 		info "请选择服务商给这台机器分配端口的方式"
-		info "1. 独享公网 IP，可以自行开放连续 UDP 端口（高位端口自动监听 8 个多路选优）"
+		info "1. 独享公网 IP，可以自行开放连续 $(proto_label) 端口（高位端口自动监听 8 个多路选优）"
 		info "2. 服务商映射端口，只能用单个固定端口"
 		_pick=$(ask "端口方式" "$_mdef")
 		if [ "$_pick" = "2" ]; then
@@ -992,21 +1308,37 @@ pick_port_and_mode() {
 	if [ "$_mode" = "mapped" ]; then
 		if [ -n "${TSUBASA_PUB_PORT:-}" ]; then
 			_pub="$TSUBASA_PUB_PORT"
+			case "$_pub" in
+				''|*[!0-9]*) die "TSUBASA_PUB_PORT 必须是 1-65535 的数字" ;;
+			esac
+			if [ "$_pub" -lt 1 ] || [ "$_pub" -gt 65535 ]; then
+				die "TSUBASA_PUB_PORT 范围是 1-65535"
+			fi
 		else
 			_pdef="$_port"
-			[ -n "$TS_PUB_PORT" ] && [ "$_port" = "$_old_lo" ] && _pdef="$TS_PUB_PORT"
-			_pub=$(ask "服务商分配的外网 UDP 端口" "$_pdef")
+			[ -n "$TS_PUB_PORT" ] && [ "$_port" = "$_old_port" ] && _pdef="$TS_PUB_PORT"
+			while :; do
+				_pub=$(ask "服务商分配的外网 $(proto_label) 端口" "$_pdef")
+				case "$_pub" in
+					''|*[!0-9]*) warn "请输入 1-65535 的数字"; continue ;;
+				esac
+				if [ "$_pub" -lt 1 ] || [ "$_pub" -gt 65535 ]; then
+					warn "端口范围是 1-65535"
+					continue
+				fi
+				break
+			done
 		fi
 		_end=0
-		info "映射端口模式：Tsubasa 走单端口 UDP ${_port}（外网 ${_pub}）"
+		info "映射端口模式：Tsubasa 走单端口 $(proto_label) ${_port}（外网 ${_pub}）"
 	else
 		_pub="$_port"
-		_end=$(calc_range_end "$_port" "direct" "$_old_lo" "$_old_hi")
+		_end=$(calc_range_end "$_port" "direct" "$TS_TRANSPORT")
 		if [ "$_end" = "0" ]; then
 			if [ "$_port" -lt 1024 ]; then
-				info "低位知名端口 UDP ${_port} 走单端口，避免连带占用 445 等端口"
+				info "低位知名端口 $(proto_label) ${_port} 走单端口，避免连带占用 445 等端口"
 			else
-				warn "端口 ${_port} 后面连续 8 个 UDP 端口有被占用的，退回单端口"
+				warn "端口 ${_port} 后面连续 8 个 $(proto_label) 端口有被占用的，退回单端口"
 			fi
 		fi
 	fi
@@ -1017,16 +1349,42 @@ pick_port_and_mode() {
 	TS_PORT_MODE="$_mode"
 }
 
+check_existing_ports_for_transport() {
+	if [ -n "${TSUBASA_PORT:-}" ]; then
+		pick_port_and_mode "$TS_PORT"
+		return 0
+	fi
+	if port_busy_for_transport "$TS_PORT" "$TS_TRANSPORT"; then
+		if ! has_interactive_input; then
+			die "当前端口 $(port_busy_reason "$TS_PORT" "$TS_TRANSPORT") 已被其他程序占用，请用 tsb port 或指定 TSUBASA_PORT 更换端口"
+		fi
+		warn "当前端口 $(port_busy_reason "$TS_PORT" "$TS_TRANSPORT") 已被其他程序占用，需要重新选择端口"
+		pick_port_and_mode ""
+		return 0
+	fi
+	if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
+		_p=$((TS_PORT + 1))
+		while [ "$_p" -le "$TS_PORT_END" ]; do
+			if port_busy_for_transport "$_p" "$TS_TRANSPORT"; then
+				warn "连续端口段中 $(port_busy_reason "$_p" "$TS_TRANSPORT") 已被其他程序占用，退回单端口 $(proto_label) ${TS_PORT}"
+				TS_PORT_END="0"
+				break
+			fi
+			_p=$((_p + 1))
+		done
+	fi
+}
+
 # ── 核心操作 ──────────────────────────────────────────
 do_install() {
 	load_meta
 	if [ -n "$TS_PORT" ] && [ -z "${TSUBASA_FORCE:-}" ]; then
-		warn "Tsubasa 已经装过了（当前监听 UDP $(listen_spec | tr -d ':')，伪装 ${TS_LOOK}）"
+		warn "Tsubasa 已经装过了（当前 $(transport_label)，监听 $(proto_label) $(listen_spec | tr -d ':')，伪装 ${TS_LOOK}）"
 		confirm "重新安装并覆盖现有配置？" n || return 0
 	fi
 	hr
-	info "安装 Tsubasa 独立服务端（免域名、UDP 抗丢包）"
-	info "许可说明：上游 Tsubasa 采用 PolyForm Noncommercial 许可，仅限个人非商业使用"
+	info "安装 Tsubasa 独立服务端（免域名、支持 UDP / Fake-TCP、抗丢包）"
+	info "许可说明：上游 Tsubasa 采用 PolyForm Noncommercial 1.0.0 许可，仅限个人非商业使用"
 
 	ensure_tools
 	check_ts_env
@@ -1041,16 +1399,16 @@ do_install() {
 		info "已存在 tsubasa-tun $(ts_version)，跳过下载"
 	fi
 
-	_old_lo=${TS_PORT:-0}
-	_old_hi=${TS_PORT_END:-0}
-	[ "$_old_hi" -lt "$_old_lo" ] && _old_hi=$_old_lo
-
-	# 全新安装默认推荐 quic 偷站
-	[ -n "$TS_PORT" ] || TS_LOOK="quic"
+	# 全新安装默认推荐 udp + quic 偷站
+	if [ -z "$TS_PORT" ]; then
+		TS_TRANSPORT="udp"
+		TS_LOOK="quic"
+	fi
+	pick_transport_mode
 	pick_look_mode
-	pick_port_and_mode "$_old_lo" "$_old_hi" "${TS_PORT:-}"
+	pick_port_and_mode "${TS_PORT:-}"
 	if [ -n "${TSUBASA_TCP_PORT:-}" ]; then
-		warn "上游 tsubasa-tun 312.25+ 已移除 tcp-listen 通道，已忽略 TSUBASA_TCP_PORT"
+		warn "上游 tsubasa-tun 312.25+ 已移除 tcp-listen 通道，已忽略 TSUBASA_TCP_PORT；如需 Fake-TCP 请使用 TSUBASA_TRANSPORT=faketcp 或 auto"
 	fi
 
 	if [ -n "${TSUBASA_MAX_RATE+x}" ]; then
@@ -1069,11 +1427,7 @@ do_install() {
 	fi
 	[ -n "$TS_TUN_ADDR" ] || TS_TUN_ADDR=$(pick_tun_addr)
 
-	if [ "$TS_PORT_END" -gt "$TS_PORT" ]; then
-		fw_open_udp "${TS_PORT}:${TS_PORT_END}"
-	else
-		fw_open_udp "$TS_PORT"
-	fi
+	fw_open_ports
 
 	install_self
 	apply_service
@@ -1084,25 +1438,20 @@ do_install() {
 do_change_port() {
 	load_meta
 	[ -n "$TS_PORT" ] || { warn "还没安装 Tsubasa"; return 0; }
-	_old_lo=$TS_PORT
-	_old_hi=$TS_PORT_END
-	[ "$_old_hi" -lt "$_old_lo" ] && _old_hi=$_old_lo
 
-	pick_port_and_mode "$_old_lo" "$_old_hi" "$TS_PORT"
-	if [ "$TS_PORT_END" -gt "$TS_PORT" ]; then
-		fw_open_udp "${TS_PORT}:${TS_PORT_END}"
-	else
-		fw_open_udp "$TS_PORT"
-	fi
+	pick_port_and_mode "$TS_PORT"
+	fw_open_ports
 	apply_service
-	ok "端口已更新为 UDP $(listen_spec | tr -d ':')"
+	ok "端口已更新为 $(proto_label) $(listen_spec | tr -d ':')"
 	show_info
 }
 
 do_tune_mode() {
 	load_meta
 	[ -n "$TS_PORT" ] || { warn "还没安装 Tsubasa"; return 0; }
+	pick_transport_mode
 	pick_look_mode
+	check_existing_ports_for_transport
 	if [ -n "${TSUBASA_MAX_RATE+x}" ]; then
 		TS_MAX_RATE="$TSUBASA_MAX_RATE"
 	else
@@ -1126,8 +1475,29 @@ do_tune_mode() {
 			TS_TAIL_REPAIR="0"
 		fi
 	fi
+	fw_open_ports
 	apply_service
-	ok "伪装模式、限速与尾包修复设置已更新"
+	ok "传输模式、伪装、限速与尾包修复设置已更新"
+	show_info
+}
+
+do_transport() {
+	load_meta
+	[ -n "$TS_PORT" ] || { warn "还没安装 Tsubasa"; return 0; }
+	_arg=${1:-}
+	if [ -n "$_arg" ]; then
+		if ! _tr=$(parse_transport_val "$_arg"); then
+			die "用法：tsb transport [udp|faketcp|auto]"
+		fi
+		TS_TRANSPORT="$_tr"
+		normalize_look_for_transport
+	else
+		pick_transport_mode
+	fi
+	check_existing_ports_for_transport
+	fw_open_ports
+	apply_service
+	ok "传输模式已切换为 $(transport_label)"
 	show_info
 }
 
@@ -1276,11 +1646,14 @@ status_line() {
 	fi
 	printf '  tsubasa-tun: %s   状态: %s\n' "$_ver" "$_st"
 	if [ -n "$TS_PORT" ]; then
-		_m="$TS_LOOK"
-		[ "$TS_LOOK" = "quic" ] && _m="quic (${TS_LOOK_SITE})"
+		if [ "$TS_LOOK" = "quic" ] || [ "$TS_LOOK" = "tls" ]; then
+			_m="${TS_LOOK} (${TS_LOOK_SITE:-自动选站})"
+		else
+			_m="$TS_LOOK"
+		fi
 		_tr_st="开启"
 		[ "$TS_TAIL_REPAIR" = "0" ] && _tr_st="关闭（省流量）"
-		printf '  伪装: %s   监听: UDP %s\n' "$_m" "$(listen_spec | tr -d ':')"
+		printf '  传输: %s   伪装: %s   监听: %s %s\n' "$(transport_label)" "$_m" "$(proto_label)" "$(listen_spec | tr -d ':')"
 		printf '  外网端口: %s   网段: %s   限速: %s   尾包修复: %s\n' "$TS_PUB_PORT" "$TS_TUN_ADDR" "${TS_MAX_RATE:-不限}" "$_tr_st"
 	fi
 	if [ -x "$ROUTE_BIN" ]; then
@@ -1300,7 +1673,7 @@ menu() {
   1. 安装 / 重新安装 Tsubasa
   2. 查看分享链接与 Yamabiko 配置
   3. 修改端口
-  4. 切换伪装模式、限速与尾包修复
+  4. 切换传输模式（UDP / Fake-TCP / 双模）、伪装、限速与尾包修复
   5. 服务端出站分流（WARP / 落地代理 / 规则 / 开关）
   6. 开关尾包修复（tail-repair，关闭可省流量）
   7. 重置密码
@@ -1332,29 +1705,31 @@ usage() {
 	cat <<'EOF'
 Tsubasa 独立一键安装与管理脚本
 用法：
-  tsb                        打开管理菜单
-  tsb install                安装 Tsubasa 服务端
-  tsb info                   查看分享链接与 Yamabiko 配置
-  tsb port                   修改监听端口
-  tsb mode                   切换伪装模式、限速与尾包修复
-  tsb tail-repair [on|off]   一键开启 / 关闭尾包修复（关闭省中小包流量）
-  tsb route [子命令]         服务端出站分流（on|off|status|warp|out|rule|final）
-  tsb reset                  重置密码
-  tsb update                 更新 tsubasa-tun 与分流组件
+  tsb                               打开管理菜单
+  tsb install                       安装 Tsubasa 服务端
+  tsb info                          查看分享链接与 Yamabiko 配置
+  tsb port                          修改监听端口
+  tsb transport [udp|faketcp|auto]  切换传输模式（纯 UDP / Fake-TCP / 双模）
+  tsb mode                          切换传输模式、伪装、限速与尾包修复
+  tsb tail-repair [on|off]          一键开启 / 关闭尾包修复（关闭省中小包流量）
+  tsb route [子命令]                服务端出站分流（on|off|status|warp|out|rule|final）
+  tsb reset                         重置密码
+  tsb update                        更新 tsubasa-tun 与分流组件
   tsb restart|stop|start|log
-  tsb uninstall              彻底卸载
+  tsb uninstall                     彻底卸载
 
 非交互环境变量（配合 install 使用）：
-  TSUBASA_LOOK=quic|obfs     伪装模式（默认 quic 偷站）
-  TSUBASA_LOOK_SITE=域名     quic 偷站回落目标，默认从实测池随机抽
-  TSUBASA_PORT=25000         监听首端口（高位自动 8 连，443 等低位自动单端口）
-  TSUBASA_MODE=direct|mapped 独享公网或映射单端口
-  TSUBASA_PUB_PORT=35000     mapped 模式下的外网 UDP 端口
-  TSUBASA_MAX_RATE=100M      可选：服务端出口限速（小口子小鸡建议设置）
-  TSUBASA_TAIL_REPAIR=1|0    尾包修复开关（默认 1 开，填 0 关省流量）
-  TSUBASA_PASSWORD=...       自定义密码
-  TSUBASA_FORCE=1            已安装时直接覆盖
-  TSUBASA_YES=1              卸载时跳过确认
+  TSUBASA_TRANSPORT=udp|faketcp|auto  传输模式（默认 udp；faketcp 仅 TCP；auto 双模）
+  TSUBASA_LOOK=quic|tls|obfs          伪装模式（默认 quic；faketcp 下自动用 tls）
+  TSUBASA_LOOK_SITE=域名|auto         偷站回落目标，填 auto 由客户端选站，默认随机抽
+  TSUBASA_PORT=25000                  监听首端口（高位自动 8 连，443 等低位自动单端口）
+  TSUBASA_MODE=direct|mapped          独享公网或映射单端口
+  TSUBASA_PUB_PORT=35000              mapped 模式下的外网端口
+  TSUBASA_MAX_RATE=100M               可选：服务端出口限速（小口子小鸡建议设置）
+  TSUBASA_TAIL_REPAIR=1|0             尾包修复开关（默认 1 开，填 0 关省流量）
+  TSUBASA_PASSWORD=...                自定义密码
+  TSUBASA_FORCE=1                     已安装时直接覆盖
+  TSUBASA_YES=1                       卸载时跳过确认
 EOF
 }
 
@@ -1371,6 +1746,7 @@ main() {
 		install) do_install ;;
 		info|links) show_info ;;
 		port) do_change_port ;;
+		transport|tp) shift; do_transport "$@" ;;
 		mode|tune) do_tune_mode ;;
 		tail-repair|tailrepair|tr) shift; do_tail_repair "$@" ;;
 		route) shift; do_route "$@" ;;

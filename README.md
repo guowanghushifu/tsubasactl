@@ -2,7 +2,7 @@
 
 [Tsubasa](https://github.com/AFK-in-RL/tsubasa) 的服务端一键脚本与跨平台命令行客户端：
 
-- `server.sh`：Linux VPS 服务端安装与管理脚本，不依赖域名和 Cloudflare
+- `server.sh`：Linux VPS 服务端安装与管理脚本，支持纯 `udp`、`faketcp`（Fake-TCP）及 `auto`（UDP + Fake-TCP 双模），不依赖域名和 Cloudflare
 - `tsb`：Go 写的跨平台 CLI 客户端，支持直接导入 `tsubasa://` 链接，自动托管官方 `yamabiko` 核心并在本地提供 SOCKS5 和 HTTP 混合代理
 
 ## 服务端安装
@@ -25,7 +25,8 @@ wget -qO- https://github.com/guowanghushifu/tsubasactl/releases/latest/download/
 tsb                        # 打开管理菜单
 tsb info                   # 重新查看分享链接和客户端配置
 tsb port                   # 修改端口或切换单多端口模式
-tsb mode                   # 切换伪装模式、出口限速与尾包修复
+tsb transport udp|faketcp|auto  # 一键切换传输模式（纯 UDP / Fake-TCP / 双模）
+tsb mode                   # 切换传输模式、伪装、出口限速与尾包修复
 tsb tail-repair on|off     # 一键开关尾包修复（关闭可省近两成中小包流量）
 tsb route                  # 服务端出站分流（WARP / 落地代理 / 规则 / 开关）
 tsb route on|off           # 一键开启 / 关闭服务端分流（关闭即零开销）
@@ -35,11 +36,16 @@ tsb log                    # 查看日志
 tsb uninstall              # 彻底卸载并清理防火墙与分流规则
 ```
 
-非交互安装需要把环境变量写在管道右侧 `sh` 前面。`TSUBASA_LOOK` 可选 `quic` 或 `obfs`，`TSUBASA_MODE` 可选 `direct` 或 `mapped`，`TSUBASA_TAIL_REPAIR` 填 `0` 可关闭尾包修复省流量：
+非交互安装需要把环境变量写在管道右侧 `sh` 前面。`TSUBASA_TRANSPORT` 可选 `udp`、`faketcp` 或 `auto`（UDP + Fake-TCP 双模），`TSUBASA_LOOK` 可选 `quic`、`tls` 或 `obfs`（`faketcp` 下会自动匹配 `tls`），`TSUBASA_MODE` 可选 `direct` 或 `mapped`，`TSUBASA_TAIL_REPAIR` 填 `0` 可关闭尾包修复省流量：
 
 ```sh
+# 默认 UDP + QUIC 偷站
 curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | \
-  TSUBASA_LOOK=quic TSUBASA_PORT=25000 TSUBASA_MODE=direct sh -s -- install
+  TSUBASA_TRANSPORT=udp TSUBASA_LOOK=quic TSUBASA_PORT=25000 TSUBASA_MODE=direct sh -s -- install
+
+# Fake-TCP + TLS 偷站（或 TSUBASA_TRANSPORT=auto 开启双模）
+curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | \
+  TSUBASA_TRANSPORT=faketcp TSUBASA_LOOK=tls TSUBASA_PORT=443 TSUBASA_MODE=direct sh -s -- install
 ```
 
 ### 服务端出站分流与尾包修复开关
@@ -57,11 +63,11 @@ tsb route off                           # 关闭服务端分流（清规则停�
 
 ### 安装脚本会做什么
 
-- 生成 `/etc/tsubasa/exit.toml`，开启 `streams`、`fec`、`gateway` 和 `multi`
-- 默认开启 `look = "quic"`，从内置的 6 个非 Cloudflare HTTP/3 目标站中随机挑一个做回落；链路 MTU 偏小或不希望依赖外部回落站时可切回 `obfs`
-- 独享公网且端口大于等于 `1024` 时自动监听连续 8 个 UDP 端口，客户端填首端口即可多路选优；小于 `1024` 的端口或 NAT 映射端口自动走单端口，避免占用相邻系统端口
+- 生成 `/etc/tsubasa/exit.toml`，写入 `transport`（`udp` / `faketcp` / `auto`）并开启 `streams`、`fec`、`gateway` 和 `multi`
+- 默认开启偷站伪装（`udp`/`auto` 为 `look = "quic"`，`faketcp` 为 `look = "tls"`），从内置的 6 个非 Cloudflare HTTP/3 目标站中随机挑一个做回落（也可填 `auto` 由客户端自动选站）；链路 MTU 偏小或不希望依赖外部回落站时可切回 `obfs`
+- 独享公网且端口大于等于 `1024` 时自动监听连续 8 个端口（按传输模式检查 UDP / TCP 占用），客户端填首端口即可多路选优；小于 `1024` 的端口或 NAT 映射端口自动走单端口，避免占用相邻系统端口
 - 自动避开宿主机已占用的 `10.9.x.1/24` 网段
-- 自动在 `ufw`、`firewalld` 或 `iptables` 中放行所需端口；云厂商后台安全组仍需手动放行安装完成时显示的全部 UDP 端口
+- 自动在 `ufw`、`firewalld` 或 `iptables` 中按传输模式放行所需 UDP / TCP 端口；云厂商后台安全组仍需手动放行安装完成时显示的全部对应端口（`faketcp` 需放行 TCP，`auto` 需同时放行 UDP 与 TCP）
 
 ## 客户端安装与使用
 
