@@ -10,28 +10,28 @@
 要求 Linux VPS、root 登录且宿主机开启 `/dev/net/tun`，支持 amd64 和 arm64。已在 Debian 和 Ubuntu 实测，脚本也适配 CentOS、Alma、Rocky 和 Alpine，详情见下方实测范围。
 
 ```sh
-curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | sh -s -- install
+curl -fsSL https://raw.githubusercontent.com/guowanghushifu/tsubasactl/refs/heads/main/server.sh | sh -s -- install
 ```
 
 Alpine 默认没有 curl，换成 wget：
 
 ```sh
-wget -qO- https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | sh -s -- install
+wget -qO- https://raw.githubusercontent.com/guowanghushifu/tsubasactl/refs/heads/main/server.sh | sh -s -- install
 ```
 
-装完后会输出 `tsubasa://` 分享链接以及 `yamabiko.toml` 的代理模式和全局 TUN 模式两套配置模板，一并存放在权限为 `0600` 的 `/etc/tsubasa/client.txt`。同时脚本会安装到 `/usr/local/bin/tsb`，平时直接敲命令管理：
+装完后会输出 `tsubasa://` 分享链接以及 `yamabiko.toml` 的代理模式和全局 TUN 模式两套配置模板，一并存放在权限为 `0600` 的 `/etc/tsubasa/client.txt`。同时脚本会安装或更新到 `/usr/local/bin/tsb`（可通过 `TSUBASA_SCRIPT_URL` 指定自定义脚本地址，默认优先 Releases 并在版本号落后时回退 `main` 分支），平时直接敲命令管理：
 
 ```sh
 tsb                        # 打开管理菜单
 tsb info                   # 重新查看分享链接和客户端配置
 tsb port                   # 修改端口或切换单多端口模式
 tsb transport udp|faketcp|auto  # 一键切换传输模式（纯 UDP / Fake-TCP / 双模）
-tsb mode                   # 切换传输模式、伪装、出口限速与尾包修复
+tsb mode                   # 切换伪装模式、出口限速与尾包修复
 tsb tail-repair on|off     # 一键开关尾包修复（关闭可省近两成中小包流量）
 tsb route                  # 服务端出站分流（WARP / 落地代理 / 规则 / 开关）
 tsb route on|off           # 一键开启 / 关闭服务端分流（关闭即零开销）
 tsb reset                  # 重置密码
-tsb update                 # 更新 tsubasa-tun 与分流组件
+tsb update                 # 更新 tsubasa-tun、管理脚本与分流组件
 tsb log                    # 查看日志
 tsb uninstall              # 彻底卸载并清理防火墙与分流规则
 ```
@@ -40,11 +40,11 @@ tsb uninstall              # 彻底卸载并清理防火墙与分流规则
 
 ```sh
 # 默认 UDP + QUIC 偷站
-curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | \
+curl -fsSL https://raw.githubusercontent.com/guowanghushifu/tsubasactl/refs/heads/main/server.sh | \
   TSUBASA_TRANSPORT=udp TSUBASA_LOOK=quic TSUBASA_PORT=25000 TSUBASA_MODE=direct sh -s -- install
 
 # Fake-TCP + TLS 偷站（或 TSUBASA_TRANSPORT=auto 开启双模）
-curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/server.sh | \
+curl -fsSL https://raw.githubusercontent.com/guowanghushifu/tsubasactl/refs/heads/main/server.sh | \
   TSUBASA_TRANSPORT=faketcp TSUBASA_LOOK=tls TSUBASA_PORT=443 TSUBASA_MODE=direct sh -s -- install
 ```
 

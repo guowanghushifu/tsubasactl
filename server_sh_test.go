@@ -510,3 +510,182 @@ printf 'CONFLICT_CAUGHT\n'
 		t.Errorf("fw_open_ports 调用次数不对：\n%s", out)
 	}
 }
+
+func runServerSHPiped(t *testing.T, extraEnv map[string]string, snippet string) (string, error) {
+	t.Helper()
+	body := loadServerSHBody(t)
+	tmp := t.TempDir()
+	confDir := filepath.Join(tmp, "etc-tsubasa")
+	if err := os.MkdirAll(confDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	harness := body + "\n" +
+		"CONF_DIR='" + confDir + "'\n" +
+		"CONF_FILE='" + filepath.Join(confDir, "exit.toml") + "'\n" +
+		"META_FILE='" + filepath.Join(confDir, "meta.env") + "'\n" +
+		"INFO_FILE='" + filepath.Join(confDir, "client.txt") + "'\n" +
+		"CTL_PATH='" + filepath.Join(tmp, "bin", "tsb") + "'\n" +
+		"ROUTE_BIN='" + filepath.Join(tmp, "libexec", "tsubasa-route") + "'\n" +
+		"BIN_PATH='" + filepath.Join(tmp, "no-such-bin") + "'\n" +
+		"hostname() { printf 'testhost.example'; }\n" +
+		snippet + "\n"
+	cmd := exec.Command("/bin/sh", "-s")
+	cmd.Stdin = strings.NewReader(harness)
+	env := os.Environ()
+	for k, v := range extraEnv {
+		env = append(env, k+"="+v)
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestServerShInstallSelfPipeAndUpgrade(t *testing.T) {
+	out, err := runServerSHPiped(t, nil, `
+mkdir -p "$(dirname "$CTL_PATH")"
+
+# 1. 模拟已有旧版 /usr/local/bin/tsb（无 SCRIPT_REV），且 releases/latest 仍返回旧版，raw main 返回新版
+cat > "$CTL_PATH" <<'EOF'
+#!/bin/sh
+# Tsubasa (tsubasa-tun) legacy
+echo "OLD_V125"
+EOF
+chmod 755 "$CTL_PATH"
+
+SCRIPT_URL="https://mock.local/releases/latest/server.sh"
+RAW_SCRIPT_URL="https://mock.local/raw/main/server.sh"
+DL_LOG="$(dirname "$CTL_PATH")/dl.log"
+http_download() {
+	_u=$1
+	_dst=$2
+	printf 'DL:%s\n' "$_u" >> "$DL_LOG"
+	if [ "$_u" = "$SCRIPT_URL" ]; then
+		cat > "$_dst" <<'EOF'
+#!/bin/sh
+# Tsubasa (tsubasa-tun) legacy
+echo "STALE_RELEASE"
+EOF
+		return 0
+	fi
+	if [ "$_u" = "$RAW_SCRIPT_URL" ]; then
+		cat > "$_dst" <<EOF
+#!/bin/sh
+# Tsubasa (tsubasa-tun) new
+SCRIPT_REV="$SCRIPT_REV"
+echo "NEW_MAIN"
+EOF
+		return 0
+	fi
+	return 1
+}
+
+install_self
+cat "$DL_LOG"
+printf 'AFTER_UPGRADE=%s\n' "$(sh "$CTL_PATH")"
+printf 'REV_AFTER_UPGRADE=%s\n' "$(script_rev_of "$CTL_PATH")"
+
+# 2. 已是最新或更高版本时，不应重复下载或降级
+http_download() {
+	printf 'UNEXPECTED_DOWNLOAD:%s\n' "$1"
+	return 1
+}
+cat > "$CTL_PATH" <<'EOF'
+#!/bin/sh
+# Tsubasa (tsubasa-tun) newer
+SCRIPT_REV="209901011"
+echo "NEWER_LOCAL"
+EOF
+chmod 755 "$CTL_PATH"
+install_self
+printf 'AFTER_NO_DOWNGRADE=%s\n' "$(sh "$CTL_PATH")"
+
+# 3. update_self 能拉取更高 SCRIPT_REV 升级
+cat > "$CTL_PATH" <<EOF
+#!/bin/sh
+# Tsubasa (tsubasa-tun) current
+SCRIPT_REV="$SCRIPT_REV"
+echo "CUR_VER"
+EOF
+chmod 755 "$CTL_PATH"
+http_download() {
+	if [ "$1" = "$RAW_SCRIPT_URL" ]; then
+		cat > "$2" <<EOF
+#!/bin/sh
+# Tsubasa (tsubasa-tun) next
+SCRIPT_REV="$((SCRIPT_REV + 1))"
+echo "NEXT_VER"
+EOF
+		return 0
+	fi
+	return 1
+}
+update_self || exit 1
+printf 'AFTER_SELF_UPDATE=%s REV=%s\n' "$(sh "$CTL_PATH")" "$(script_rev_of "$CTL_PATH")"
+`)
+	if err != nil {
+		t.Fatalf("管道自安装与升级测试失败：%v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"DL:https://mock.local/releases/latest/server.sh",
+		"DL:https://mock.local/raw/main/server.sh",
+		"AFTER_UPGRADE=NEW_MAIN",
+		"AFTER_NO_DOWNGRADE=NEWER_LOCAL",
+		"AFTER_SELF_UPDATE=NEXT_VER",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("输出缺少 %q：\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "UNEXPECTED_DOWNLOAD") {
+		t.Errorf("不应在本地已是新版时触发下载：\n%s", out)
+	}
+}
+
+func TestServerShStatusLineAndMenu(t *testing.T) {
+	out, err := runServerSHSnippet(t, nil, `
+ts_version() { printf '314.72'; }
+svc_active() { return 0; }
+TS_PORT='39562'
+TS_PORT_END='39569'
+TS_PUB_PORT='39562'
+TS_PORT_MODE='direct'
+TS_PASSWORD='pw'
+TS_TUN_ADDR='10.9.0.1/24'
+TS_IP4='203.0.113.5'
+TS_IP6=''
+TS_LOOK_SITE='www.dell.com'
+TS_MAX_RATE=''
+TS_TAIL_REPAIR='1'
+
+TS_TRANSPORT='auto'; TS_LOOK='quic'; save_meta
+printf '===AUTO===\n'
+status_line
+
+TS_PORT='443'; TS_PORT_END='0'; TS_PUB_PORT='443'
+TS_TRANSPORT='faketcp'; TS_LOOK='tls'; save_meta
+printf '===FAKETCP===\n'
+status_line
+
+TS_PORT='25000'; TS_PORT_END='25007'; TS_PUB_PORT='25000'
+TS_TRANSPORT='udp'; TS_LOOK='quic'; save_meta
+printf '===UDP===\n'
+status_line
+`)
+	if err != nil {
+		t.Fatalf("status_line 测试失败：%v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"传输: UDP + Fake-TCP (auto)   伪装: quic/tls (www.dell.com)   监听: UDP+TCP 39562-39569",
+		"传输: Fake-TCP   伪装: tls (www.dell.com)   监听: TCP 443",
+		"传输: UDP   伪装: quic (www.dell.com)   监听: UDP 25000-25007",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status_line 输出缺少 %q：\n%s", want, out)
+		}
+	}
+
+	body := loadServerSHBody(t)
+	if !strings.Contains(body, "4. 切换传输模式（UDP / Fake-TCP / 双模 auto）") || !strings.Contains(body, "4) do_transport ;;") {
+		t.Errorf("主菜单缺少独立的传输模式切换项")
+	}
+}

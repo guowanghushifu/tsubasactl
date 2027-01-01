@@ -15,8 +15,10 @@ ROUTE_BIN="/usr/local/libexec/tsubasa-route"
 SVC_NAME="tsubasa-tun"
 TSB_GROUP="tsubasa"
 TS_REPO="AFK-in-RL/tsubasa"
+SCRIPT_REV="202701011"
 RELEASE_BASE="https://github.com/guowanghushifu/tsubasactl/releases/latest/download"
-SCRIPT_URL="${RELEASE_BASE}/server.sh"
+RAW_SCRIPT_URL="https://raw.githubusercontent.com/guowanghushifu/tsubasactl/main/server.sh"
+SCRIPT_URL="${TSUBASA_SCRIPT_URL:-${RELEASE_BASE}/server.sh}"
 FW_TAG="tsubasa-allow"
 
 # 经实测同时满足国内可直连、HTTP/3 QUIC、X25519MLKEM768 混合密钥交换且 ConnID >= 8 的回落站
@@ -588,25 +590,93 @@ install_bin() {
 	ok "tsubasa-tun $_got"
 }
 
+script_rev_of() {
+	_sr_f=$1
+	[ -f "$_sr_f" ] || { printf '0'; return 0; }
+	_sr_r=$(awk -F'"' '/^SCRIPT_REV="[0-9]+"/{print $2; exit}' "$_sr_f" 2>/dev/null || true)
+	case "$_sr_r" in
+		''|*[!0-9]*) printf '0' ;;
+		*) printf '%s' "$_sr_r" ;;
+	esac
+}
+
+valid_script_file() {
+	_vs_f=$1
+	[ -s "$_vs_f" ] || return 1
+	head -n 2 "$_vs_f" 2>/dev/null | grep -q "tsubasa-tun" || return 1
+	sh -n "$_vs_f" >/dev/null 2>&1 || return 1
+}
+
+download_script_if_newer() {
+	_dl_min_rev=$1
+	_dl_dst=$2
+	_dl_tmp="${_dl_dst}.tmp"
+	mkdir -p "$(dirname "$_dl_dst")"
+	if [ -n "${TSUBASA_SCRIPT_URL:-}" ]; then
+		_dl_urls="$TSUBASA_SCRIPT_URL"
+	else
+		_dl_urls="$SCRIPT_URL $RAW_SCRIPT_URL"
+	fi
+	for _dl_u in $_dl_urls; do
+		[ -n "$_dl_u" ] || continue
+		if ! http_download "$_dl_u" "$_dl_tmp" 2>/dev/null; then
+			rm -f "$_dl_tmp"
+			continue
+		fi
+		if ! valid_script_file "$_dl_tmp"; then
+			rm -f "$_dl_tmp"
+			continue
+		fi
+		_dl_got_rev=$(script_rev_of "$_dl_tmp")
+		if [ "$_dl_got_rev" -ge "$_dl_min_rev" ]; then
+			chmod 755 "$_dl_tmp"
+			mv -f "$_dl_tmp" "$_dl_dst"
+			return 0
+		fi
+		rm -f "$_dl_tmp"
+	done
+	return 1
+}
+
 install_self() {
-	_src=${0:-}
-	if [ -f "$_src" ] && [ "$_src" != "$CTL_PATH" ]; then
-		if head -n 2 "$_src" 2>/dev/null | grep -q "tsubasa-tun"; then
-			cp -f "$_src" "$CTL_PATH.tmp"
-			chmod 755 "$CTL_PATH.tmp"
-			mv -f "$CTL_PATH.tmp" "$CTL_PATH"
+	_is_src=${0:-}
+	if [ -f "$_is_src" ] && [ "$_is_src" != "$CTL_PATH" ] && valid_script_file "$_is_src"; then
+		mkdir -p "$(dirname "$CTL_PATH")"
+		cp -f "$_is_src" "$CTL_PATH.tmp"
+		chmod 755 "$CTL_PATH.tmp"
+		mv -f "$CTL_PATH.tmp" "$CTL_PATH"
+		return 0
+	fi
+	if [ "$_is_src" = "$CTL_PATH" ] && [ -x "$CTL_PATH" ]; then
+		return 0
+	fi
+	_is_rev=$(script_rev_of "$CTL_PATH")
+	if [ ! -x "$CTL_PATH" ] || [ "$_is_rev" -lt "$SCRIPT_REV" ]; then
+		if download_script_if_newer "$SCRIPT_REV" "$CTL_PATH"; then
+			ok "已更新管理脚本到 $CTL_PATH"
+		elif [ ! -x "$CTL_PATH" ]; then
+			warn "未能自动保存管理脚本到 ${CTL_PATH}，后续可手动下载 server.sh"
+		else
+			warn "未能从远端拉取新版管理脚本，现有 ${CTL_PATH} 仍为旧版（rev ${_is_rev}），建议手动覆盖 ${CTL_PATH}"
+		fi
+	fi
+}
+
+update_self() {
+	_us_cur_rev=$(script_rev_of "$CTL_PATH")
+	_us_want_rev=$_us_cur_rev
+	[ "$_us_want_rev" -lt "$SCRIPT_REV" ] && _us_want_rev="$SCRIPT_REV"
+	if download_script_if_newer $((_us_want_rev + 1)) "$CTL_PATH"; then
+		ok "管理脚本 ${CTL_PATH} 已更新（rev $(script_rev_of "$CTL_PATH")）"
+		return 0
+	fi
+	if [ ! -x "$CTL_PATH" ] || [ "$_us_cur_rev" -lt "$SCRIPT_REV" ]; then
+		if download_script_if_newer "$SCRIPT_REV" "$CTL_PATH"; then
+			ok "管理脚本 ${CTL_PATH} 已更新（rev $(script_rev_of "$CTL_PATH")）"
 			return 0
 		fi
 	fi
-	if [ ! -x "$CTL_PATH" ] && [ -n "${SCRIPT_URL:-}" ]; then
-		if http_download "$SCRIPT_URL" "$CTL_PATH.tmp" 2>/dev/null; then
-			chmod 755 "$CTL_PATH.tmp"
-			mv -f "$CTL_PATH.tmp" "$CTL_PATH"
-		else
-			rm -f "$CTL_PATH.tmp"
-			warn "未能自动保存管理脚本到 $CTL_PATH，后续可手动下载 server.sh"
-		fi
-	fi
+	return 1
 }
 
 # ── 服务管理 ──────────────────────────────────────────
@@ -636,7 +706,7 @@ check_systemd_dropins() {
 						esac
 						_src=${_src#+}
 						if [ -n "$_src" ] && [ ! -e "$_src" ]; then
-							warn "检测到 $_df 挂载了不存在的路径 $_src，会导致 systemd 报 226/NAMESPACE 启动失败；请补回该文件或移除 $_df"
+							warn "检测到 $_df 挂载了不存在的路径 ${_src}，会导致 systemd 报 226/NAMESPACE 启动失败；请补回该文件或移除 $_df"
 						fi
 					done
 					;;
@@ -979,6 +1049,9 @@ apply_service() {
 		sleep 0.3 2>/dev/null || sleep 1
 	done
 	svc_log 30 0
+	if transport_uses_tcp; then
+		warn "Fake-TCP / 双模需要 root 或 CAP_NET_RAW 权限，且不能与其他程序（如 Nginx / Apache / Xray）共用同一 TCP 端口"
+	fi
 	die "端口没起来（$(proto_label) $(listen_spec | tr -d ':')），请看上面的日志"
 }
 
@@ -1022,7 +1095,7 @@ show_info() {
 				_mode_tip="传输模式：Fake-TCP   伪装：tls 偷站（回落 ${_site_label}）"
 			else
 				_uri="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp&obfs=tls#${_host}-Tsubasa-FakeTCP"
-				_mode_tip="传输模式：Fake-TCP   伪装：obfs 混淆（obfs-prefix = tls）"
+				_mode_tip="传输模式：Fake-TCP   伪装：obfs 混淆"
 			fi
 			if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
 				_range_tip="监听范围：TCP ${TS_PORT}-${TS_PORT_END}（Fake-TCP，客户端填首端口 ${TS_PUB_PORT}）"
@@ -1040,7 +1113,7 @@ show_info() {
 				_uri="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp-auto&obfs=tls#${_host}-Tsubasa-Auto"
 				_uri_udp="tsubasa://${TS_PASSWORD}@${_hp}?obfs=tls#${_host}-Tsubasa-UDP"
 				_uri_ftcp="tsubasa://${TS_PASSWORD}@${_hp}?transport=faketcp&obfs=tls#${_host}-Tsubasa-FakeTCP"
-				_mode_tip="传输模式：UDP + Fake-TCP 双模（auto）   伪装：obfs 混淆（obfs-prefix = tls）"
+				_mode_tip="传输模式：UDP + Fake-TCP 双模（auto）   伪装：obfs 混淆"
 			fi
 			if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
 				_range_tip="监听范围：UDP+TCP ${TS_PORT}-${TS_PORT_END}（双模，客户端填首端口 ${TS_PUB_PORT}）"
@@ -1054,7 +1127,7 @@ show_info() {
 				_mode_tip="传输模式：UDP   伪装：quic 偷站（回落 ${_site_label}，消除 50 包建连特征）"
 			else
 				_uri="tsubasa://${TS_PASSWORD}@${_hp}?obfs=tls#${_host}-Tsubasa"
-				_mode_tip="传输模式：UDP   伪装：obfs 混淆（obfs-prefix = tls）"
+				_mode_tip="传输模式：UDP   伪装：obfs 混淆"
 			fi
 			if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
 				_range_tip="监听范围：UDP ${TS_PORT}-${TS_PORT_END}（客户端填首端口 ${TS_PUB_PORT} 会自动发现其余端口）"
@@ -1084,7 +1157,11 @@ show_info() {
 		printf '%s\n' "$_range_tip"
 		printf '隧道网段：%s   %s\n\n' "$TS_TUN_ADDR" "$_rate_tip"
 
-		printf '【Yamabiko 本地 SOCKS5/HTTP 代理模式配置】无需管理员权限（Fake-TCP 除外），保存为 yamabiko.toml\n'
+		if [ "$TS_TRANSPORT" = "udp" ]; then
+			printf '【Yamabiko 本地 SOCKS5/HTTP 代理模式配置】无需管理员权限，保存为 yamabiko.toml\n'
+		else
+			printf '【Yamabiko 本地 SOCKS5/HTTP 代理模式配置】Fake-TCP 模式需要 root / 管理员权限，保存为 yamabiko.toml\n'
+		fi
 		printf 'password     = "%s"\n' "$TS_PASSWORD"
 		printf 'exits        = ["%s=%s"]\n' "$_host" "$_hp"
 		printf 'socks-listen = "127.0.0.1:1080"\n'
@@ -1126,14 +1203,14 @@ show_info() {
 		printf -- '- 客户端需用 Yamabiko（https://github.com/AFK-in-RL/yamabiko），Clash / v2rayN / 小火箭 / sing-box 暂不支持\n'
 		if [ "$TS_TRANSPORT" = "udp" ]; then
 			printf -- '- 配置文件里的 control 用于配合 Yamabiko 桌面图形面板接管核心，hop 每 10 分钟无感换源端口防长流特征\n'
-			printf -- '- 手机端目前暂不可日常使用（无 Android 版，iOS 仅有未实机运行过的未签名 IPA）\n'
+			printf -- '- 手机端目前暂不可日常使用（无 Android 版，iOS 仅有未实机运行过的未签名 IPA；移动设备仅支持 UDP）\n'
 		else
 			printf -- '- 配置文件里的 control 用于配合 Yamabiko 桌面图形面板接管核心\n'
 			printf -- '- Fake-TCP 客户端需 root / 管理员权限：macOS 需 yamabiko >= 313.70 且 sudo 运行；Linux 需 root 或给核心授权 setcap cap_net_raw,cap_net_admin+ep；Windows 需放 WinDivert.dll 与 WinDivert64.sys 且管理员运行\n'
 			if [ "$TS_TRANSPORT" = "auto" ]; then
 				printf -- '- 手机端不支持 Fake-TCP，移动设备或无管理员权限场景请使用上面的「纯 UDP 链接」\n'
 			else
-				printf -- '- 纯 Fake-TCP 模式不支持手机端；若需兼顾移动端可执行 tsb transport auto 开启双模\n'
+				printf -- '- 纯 Fake-TCP 模式不支持手机端（移动设备仅支持 UDP）；若需兼顾移动端可执行 tsb transport auto 开启双模\n'
 			fi
 		fi
 		printf -- '- 上游 Tsubasa 采用 PolyForm Noncommercial 许可，仅限个人非商业使用\n'
@@ -1237,7 +1314,12 @@ pick_look_mode() {
 			esac
 		else
 			_sdef="${TS_LOOK_SITE:-$(pick_default_look_site)}"
-			_site=$(ask "回落目标站域名（需支持 HTTP/3 且国内未墙，勿填 Cloudflare 站点，填 auto 由客户端自动选站，回车用推荐）" "$_sdef")
+			if [ "$TS_TRANSPORT" = "faketcp" ]; then
+				_site_prompt="回落目标站域名（需支持 TLS 1.3 混合密钥交换且国内未墙，勿填 Cloudflare 站点，填 auto 由客户端自动选站，回车用推荐）"
+			else
+				_site_prompt="回落目标站域名（需支持 HTTP/3 且国内未墙，勿填 Cloudflare 站点，填 auto 由客户端自动选站，回车用推荐）"
+			fi
+			_site=$(ask "$_site_prompt" "$_sdef")
 			case "$_site" in
 				""|auto|AUTO|none|NONE) TS_LOOK_SITE="" ;;
 				*) TS_LOOK_SITE="${_site%:*}" ;;
@@ -1267,16 +1349,30 @@ pick_port_and_mode() {
 			die "$(port_busy_reason "$_port" "$TS_TRANSPORT") 已被其他程序占用，请换一个端口"
 		fi
 	else
+		_tries=0
 		while :; do
+			_tries=$((_tries + 1))
 			_port=$(ask "Tsubasa 监听首端口（$(proto_label)，回车用随机高位 8 连端口；填 443 则走单端口）" "$_def_port")
 			case "$_port" in
-				''|*[!0-9]*) warn "请输入 1-65535 的数字"; continue ;;
+				''|*[!0-9]*)
+					if [ "$_tries" -ge 2 ] && ! has_interactive_input; then
+						die "无法从非交互输入读取有效端口，请通过 TSUBASA_PORT 指定"
+					fi
+					warn "请输入 1-65535 的数字"
+					continue
+					;;
 			esac
 			if [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ]; then
+				if [ "$_tries" -ge 2 ] && ! has_interactive_input; then
+					die "无法从非交互输入读取有效端口，请通过 TSUBASA_PORT 指定"
+				fi
 				warn "端口范围是 1-65535"
 				continue
 			fi
 			if port_busy_for_transport "$_port" "$TS_TRANSPORT"; then
+				if [ "$_tries" -ge 2 ] && ! has_interactive_input; then
+					die "$(port_busy_reason "$_port" "$TS_TRANSPORT") 已被占用，请通过 TSUBASA_PORT 指定可用端口"
+				fi
 				warn "$(port_busy_reason "$_port" "$TS_TRANSPORT") 已被占用，换一个"
 				continue
 			fi
@@ -1318,7 +1414,11 @@ pick_port_and_mode() {
 			_pdef="$_port"
 			[ -n "$TS_PUB_PORT" ] && [ "$_port" = "$_old_port" ] && _pdef="$TS_PUB_PORT"
 			while :; do
-				_pub=$(ask "服务商分配的外网 $(proto_label) 端口" "$_pdef")
+				if [ "$TS_TRANSPORT" = "auto" ]; then
+					_pub=$(ask "服务商分配的外网端口（需同时映射 UDP 与 TCP）" "$_pdef")
+				else
+					_pub=$(ask "服务商分配的外网 $(proto_label) 端口" "$_pdef")
+				fi
 				case "$_pub" in
 					''|*[!0-9]*) warn "请输入 1-65535 的数字"; continue ;;
 				esac
@@ -1363,15 +1463,24 @@ check_existing_ports_for_transport() {
 		return 0
 	fi
 	if [ "${TS_PORT_END:-0}" -gt "$TS_PORT" ]; then
-		_p=$((TS_PORT + 1))
-		while [ "$_p" -le "$TS_PORT_END" ]; do
-			if port_busy_for_transport "$_p" "$TS_TRANSPORT"; then
-				warn "连续端口段中 $(port_busy_reason "$_p" "$TS_TRANSPORT") 已被其他程序占用，退回单端口 $(proto_label) ${TS_PORT}"
+		_ce_p=$((TS_PORT + 1))
+		while [ "$_ce_p" -le "$TS_PORT_END" ]; do
+			if port_busy_for_transport "$_ce_p" "$TS_TRANSPORT"; then
+				warn "连续端口段中 $(port_busy_reason "$_ce_p" "$TS_TRANSPORT") 已被其他程序占用，退回单端口 $(proto_label) ${TS_PORT}"
 				TS_PORT_END="0"
 				break
 			fi
-			_p=$((_p + 1))
+			_ce_p=$((_ce_p + 1))
 		done
+	fi
+}
+
+warn_if_old_bin_for_faketcp() {
+	if transport_uses_tcp && [ -x "$BIN_PATH" ]; then
+		_cur_v=$(ts_version)
+		if [ -n "$_cur_v" ] && ! ts_ver_gt_312_25; then
+			warn "当前 tsubasa-tun ($_cur_v) 版本较旧，建议运行 tsb update 升级以获取完整 Fake-TCP 与 hello=browser 支持"
+		fi
 	fi
 }
 
@@ -1405,6 +1514,7 @@ do_install() {
 		TS_LOOK="quic"
 	fi
 	pick_transport_mode
+	warn_if_old_bin_for_faketcp
 	pick_look_mode
 	pick_port_and_mode "${TS_PORT:-}"
 	if [ -n "${TSUBASA_TCP_PORT:-}" ]; then
@@ -1449,9 +1559,15 @@ do_change_port() {
 do_tune_mode() {
 	load_meta
 	[ -n "$TS_PORT" ] || { warn "还没安装 Tsubasa"; return 0; }
-	pick_transport_mode
+	if [ -n "${TSUBASA_TRANSPORT:-}" ]; then
+		pick_transport_mode
+		warn_if_old_bin_for_faketcp
+	fi
 	pick_look_mode
-	check_existing_ports_for_transport
+	if [ -n "${TSUBASA_TRANSPORT:-}" ]; then
+		check_existing_ports_for_transport
+		fw_open_ports
+	fi
 	if [ -n "${TSUBASA_MAX_RATE+x}" ]; then
 		TS_MAX_RATE="$TSUBASA_MAX_RATE"
 	else
@@ -1475,9 +1591,8 @@ do_tune_mode() {
 			TS_TAIL_REPAIR="0"
 		fi
 	fi
-	fw_open_ports
 	apply_service
-	ok "传输模式、伪装、限速与尾包修复设置已更新"
+	ok "伪装、限速与尾包修复设置已更新"
 	show_info
 }
 
@@ -1494,6 +1609,7 @@ do_transport() {
 	else
 		pick_transport_mode
 	fi
+	warn_if_old_bin_for_faketcp
 	check_existing_ports_for_transport
 	fw_open_ports
 	apply_service
@@ -1576,6 +1692,7 @@ do_reset_password() {
 
 do_update() {
 	ensure_tools
+	update_self || true
 	_cur=$(ts_version)
 	_latest=$(gh_latest "$TS_REPO")
 	[ -n "$_latest" ] || { warn "拿不到最新版本号"; return 1; }
@@ -1595,6 +1712,7 @@ do_update() {
 			fi
 			return 1
 		fi
+		show_info >/dev/null 2>&1 || true
 	fi
 	rm -f "$BIN_PATH.old"
 	if [ -x "$ROUTE_BIN" ]; then
@@ -1647,7 +1765,11 @@ status_line() {
 	printf '  tsubasa-tun: %s   状态: %s\n' "$_ver" "$_st"
 	if [ -n "$TS_PORT" ]; then
 		if [ "$TS_LOOK" = "quic" ] || [ "$TS_LOOK" = "tls" ]; then
-			_m="${TS_LOOK} (${TS_LOOK_SITE:-自动选站})"
+			if [ "$TS_TRANSPORT" = "auto" ]; then
+				_m="quic/tls (${TS_LOOK_SITE:-自动选站})"
+			else
+				_m="${TS_LOOK} (${TS_LOOK_SITE:-自动选站})"
+			fi
 		else
 			_m="$TS_LOOK"
 		fi
@@ -1673,13 +1795,14 @@ menu() {
   1. 安装 / 重新安装 Tsubasa
   2. 查看分享链接与 Yamabiko 配置
   3. 修改端口
-  4. 切换传输模式（UDP / Fake-TCP / 双模）、伪装、限速与尾包修复
-  5. 服务端出站分流（WARP / 落地代理 / 规则 / 开关）
-  6. 开关尾包修复（tail-repair，关闭可省流量）
-  7. 重置密码
-  8. 更新 tsubasa-tun
-  9. 服务：重启 / 停止 / 启动 / 日志
-  10. 彻底卸载
+  4. 切换传输模式（UDP / Fake-TCP / 双模 auto）
+  5. 切换伪装模式、限速与尾包修复
+  6. 服务端出站分流（WARP / 落地代理 / 规则 / 开关）
+  7. 开关尾包修复（tail-repair，关闭可省流量）
+  8. 重置密码
+  9. 更新 tsubasa-tun 与管理脚本
+  10. 服务：重启 / 停止 / 启动 / 日志
+  11. 彻底卸载
   0. 退出
 EOF
 		_pick=$(ask "请选择" "")
@@ -1687,13 +1810,14 @@ EOF
 			1) do_install ;;
 			2) show_info ;;
 			3) do_change_port ;;
-			4) do_tune_mode ;;
-			5) do_route ;;
-			6) do_tail_repair ;;
-			7) do_reset_password ;;
-			8) do_update ;;
-			9) do_svc_menu ;;
-			10) do_uninstall; exit 0 ;;
+			4) do_transport ;;
+			5) do_tune_mode ;;
+			6) do_route ;;
+			7) do_tail_repair ;;
+			8) do_reset_password ;;
+			9) do_update ;;
+			10) do_svc_menu ;;
+			11) do_uninstall; exit 0 ;;
 			0|q) exit 0 ;;
 			*) continue ;;
 		esac
@@ -1710,11 +1834,11 @@ Tsubasa 独立一键安装与管理脚本
   tsb info                          查看分享链接与 Yamabiko 配置
   tsb port                          修改监听端口
   tsb transport [udp|faketcp|auto]  切换传输模式（纯 UDP / Fake-TCP / 双模）
-  tsb mode                          切换传输模式、伪装、限速与尾包修复
+  tsb mode                          切换伪装模式、限速与尾包修复
   tsb tail-repair [on|off]          一键开启 / 关闭尾包修复（关闭省中小包流量）
   tsb route [子命令]                服务端出站分流（on|off|status|warp|out|rule|final）
   tsb reset                         重置密码
-  tsb update                        更新 tsubasa-tun 与分流组件
+  tsb update                        更新 tsubasa-tun、管理脚本与分流组件
   tsb restart|stop|start|log
   tsb uninstall                     彻底卸载
 
