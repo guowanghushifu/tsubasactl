@@ -122,3 +122,33 @@ func removeSelfBinary(exe string) error {
 	detachCmd(cmd)
 	return cmd.Start()
 }
+
+func replaceSelfBinary(tmpPath, dstPath string) error {
+	oldPath := dstPath + ".old"
+	_ = os.Remove(oldPath)
+	if err := os.Rename(dstPath, oldPath); err != nil {
+		return fmt.Errorf("重命名旧版本失败：%v", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Rename(oldPath, dstPath)
+		return fmt.Errorf("替换新版本失败：%v", err)
+	}
+	_ = removeSelfBinary(oldPath)
+	return nil
+}
+
+func cleanupOldSelfBinary() {
+	raw, resolved := currentExePaths()
+	if raw != "" {
+		_ = os.Remove(raw + ".old")
+	}
+	if resolved != "" && resolved != raw {
+		_ = os.Remove(resolved + ".old")
+	}
+}
+
+func canReexecSelf() bool { return false }
+
+func reexecSelf(string) error {
+	return errors.New("Windows 不支持原地重启，请手动重新运行 tsb")
+}

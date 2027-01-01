@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -269,26 +274,87 @@ func TestIsUnsafeRemoveDir(t *testing.T) {
 }
 
 func TestSpeedTestParams(t *testing.T) {
-	u10, to10, err := speedTestParams(10)
+	s10, err := speedTestParams(10)
 	if err != nil {
 		t.Fatalf("speedTestParams(10) error: %v", err)
 	}
-	if u10 != "https://speed.cloudflare.com/__down?bytes=10000000" || to10 != 40*time.Second {
-		t.Fatalf("speedTestParams(10) = (%q, %v)", u10, to10)
+	if s10.URL != "https://speed.cloudflare.com/__down?bytes=10000000" || s10.Chunks != 1 || s10.Timeout != 40*time.Second {
+		t.Fatalf("speedTestParams(10) = %+v", s10)
 	}
 
-	u100, to100, err := speedTestParams(100)
+	s100, err := speedTestParams(100)
 	if err != nil {
 		t.Fatalf("speedTestParams(100) error: %v", err)
 	}
-	if u100 != "https://speed.cloudflare.com/__down?bytes=100000000" || to100 != 120*time.Second {
-		t.Fatalf("speedTestParams(100) = (%q, %v)", u100, to100)
+	if s100.URL != "https://speed.cloudflare.com/__down?bytes=50000000" || s100.Chunks != 2 || s100.Timeout != 120*time.Second {
+		t.Fatalf("speedTestParams(100) = %+v", s100)
 	}
 
 	for _, invalid := range []int{0, -1, 50} {
-		if _, _, err := speedTestParams(invalid); err == nil {
+		if _, err := speedTestParams(invalid); err == nil {
 			t.Errorf("speedTestParams(%d) expected error, got nil", invalid)
 		}
+	}
+}
+
+func TestRunSpeedDownload(t *testing.T) {
+	// 1. 2-chunk success
+	chunkPayload := bytes.Repeat([]byte("a"), 64*1024)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(chunkPayload)
+	}))
+	defer srv.Close()
+
+	n, _, err := runSpeedDownload(context.Background(), srv.Client(), speedTestSpec{
+		URL:     srv.URL,
+		Chunks:  2,
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("2-chunk download failed: %v", err)
+	}
+	if n != int64(2*len(chunkPayload)) || hits.Load() != 2 {
+		t.Fatalf("2-chunk got n=%d hits=%d", n, hits.Load())
+	}
+
+	// 2. 403 on chunk 1
+	srv403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv403.Close()
+
+	n403, _, err := runSpeedDownload(context.Background(), srv403.Client(), speedTestSpec{
+		URL:     srv403.URL,
+		Chunks:  2,
+		Timeout: 10 * time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "403 Forbidden") || n403 != 0 {
+		t.Fatalf("expected 403 error with n=0, got n=%d err=%v", n403, err)
+	}
+
+	// 3. Partial download (403 on chunk 2)
+	partPayload := bytes.Repeat([]byte("b"), 32*1024)
+	var partHits atomic.Int32
+	srvPart := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if partHits.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(partPayload)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srvPart.Close()
+
+	nPart, _, err := runSpeedDownload(context.Background(), srvPart.Client(), speedTestSpec{
+		URL:     srvPart.URL,
+		Chunks:  2,
+		Timeout: 10 * time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "403 Forbidden") || nPart != int64(len(partPayload)) {
+		t.Fatalf("expected partial 403 error with n=%d, got n=%d err=%v", len(partPayload), nPart, err)
 	}
 }
 

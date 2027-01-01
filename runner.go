@@ -422,15 +422,59 @@ func socksHTTPClient(proxyAddr string, timeout time.Duration) *http.Client {
 
 const cloudflareSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=%d"
 
-func speedTestParams(sizeMB int) (string, time.Duration, error) {
+// speedTestSpec 描述单线程下载测速计划。
+// Cloudflare speed.cloudflare.com/__down 对单次 >= 100 MB 的直接请求会返回 403，
+// 因此 100 MB 测速在同一 keep-alive 连接上顺序下载 2 个 50 MB 分片。
+type speedTestSpec struct {
+	URL     string
+	Chunks  int
+	Timeout time.Duration
+}
+
+func speedTestParams(sizeMB int) (speedTestSpec, error) {
 	switch sizeMB {
 	case 10:
-		return fmt.Sprintf(cloudflareSpeedTestURL, 10*1_000_000), 40 * time.Second, nil
+		return speedTestSpec{
+			URL:     fmt.Sprintf(cloudflareSpeedTestURL, 10*1_000_000),
+			Chunks:  1,
+			Timeout: 40 * time.Second,
+		}, nil
 	case 100:
-		return fmt.Sprintf(cloudflareSpeedTestURL, 100*1_000_000), 120 * time.Second, nil
+		return speedTestSpec{
+			URL:     fmt.Sprintf(cloudflareSpeedTestURL, 50*1_000_000),
+			Chunks:  2,
+			Timeout: 120 * time.Second,
+		}, nil
 	default:
-		return "", 0, fmt.Errorf("不支持的测速大小：%d MB（仅支持 10 或 100）", sizeMB)
+		return speedTestSpec{}, fmt.Errorf("不支持的测速大小：%d MB（仅支持 10 或 100）", sizeMB)
 	}
+}
+
+func runSpeedDownload(ctx context.Context, client *http.Client, spec speedTestSpec) (int64, time.Duration, error) {
+	st0 := time.Now()
+	var total int64
+	for i := 0; i < spec.Chunks; i++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
+		if err != nil {
+			return total, time.Since(st0), fmt.Errorf("构造测速请求失败：%v", err)
+		}
+		sresp, err := client.Do(req)
+		if err != nil {
+			return total, time.Since(st0), fmt.Errorf("测速请求失败：%v", err)
+		}
+		if sresp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(sresp.Body, 4096))
+			sresp.Body.Close()
+			return total, time.Since(st0), fmt.Errorf("测速服务返回异常状态：%s", sresp.Status)
+		}
+		n, copyErr := io.Copy(io.Discard, sresp.Body)
+		sresp.Body.Close()
+		total += n
+		if copyErr != nil {
+			return total, time.Since(st0), fmt.Errorf("测速中断：%v", copyErr)
+		}
+	}
+	return total, time.Since(st0), nil
 }
 
 func testProxy(st *State, speedMB int) error {
@@ -458,25 +502,22 @@ func testProxy(st *State, speedMB int) error {
 	if speedMB <= 0 {
 		return nil
 	}
-	dlURL, timeout, err := speedTestParams(speedMB)
+	spec, err := speedTestParams(speedMB)
 	if err != nil {
 		return err
 	}
-	info("正在从 Cloudflare 下载 %d MB 测速文件...", speedMB)
-	sclient := socksHTTPClient(st.Settings.ListenAddr, timeout)
-	st0 := time.Now()
-	sresp, err := sclient.Get(dlURL)
-	if err != nil {
-		return fmt.Errorf("测速请求失败：%v", err)
+	if spec.Chunks > 1 {
+		info("正在从 Cloudflare 下载 %d MB 测速文件（%d×%d MB 顺序分片）...", speedMB, spec.Chunks, speedMB/spec.Chunks)
+	} else {
+		info("正在从 Cloudflare 下载 %d MB 测速文件...", speedMB)
 	}
-	defer sresp.Body.Close()
-	if sresp.StatusCode != http.StatusOK {
-		return fmt.Errorf("测速服务返回异常状态：%s", sresp.Status)
-	}
-	n, err := io.Copy(io.Discard, sresp.Body)
-	dur := time.Since(st0)
+	ctx, cancel := context.WithTimeout(context.Background(), spec.Timeout)
+	defer cancel()
+	sclient := socksHTTPClient(st.Settings.ListenAddr, 0)
+	defer sclient.CloseIdleConnections()
+	n, dur, err := runSpeedDownload(ctx, sclient, spec)
 	if err != nil && n == 0 {
-		return fmt.Errorf("测速中断：%v", err)
+		return err
 	}
 	if err != nil {
 		warn("测速未完整下载（%v），以下按已下载数据计算", err)

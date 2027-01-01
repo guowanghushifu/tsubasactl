@@ -77,7 +77,7 @@ tsb route off                           # 关闭服务端分流（清规则停�
 curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/install.sh | sh
 ```
 
-脚本按系统架构从 Releases 下载 `tsb`，不需要 root，依次尝试装进 `/opt/homebrew/bin` 或 `/usr/local/bin`，均不可写时落到 `~/.local/bin` 并在不在 `PATH` 时给出提示。升级 `tsb` 本身重跑这条命令即可。
+脚本按系统架构从 Releases 下载 `tsb`，不需要 root，依次尝试装进 `/opt/homebrew/bin` 或 `/usr/local/bin`，均不可写时落到 `~/.local/bin` 并在不在 `PATH` 时给出提示。升级 `tsb` 本身可直接执行 `tsb update`（或在菜单选 10），也可重跑这条命令。
 
 ### Windows
 
@@ -93,7 +93,7 @@ tsb test --speed             # 测出口 IP、首包延迟和 10 MB 单线程下
 tsb setup                    # 一键配置第三方客户端（sing-box / Clash / v2rayN）
 tsb guide                    # 打印带当前节点 IP 的 v2rayN 和 Clash 文字配置
 tsb stop                     # 停止后台代理
-tsb update                   # 更新官方 yamabiko 核心
+tsb update                   # 检查并更新 tsb 客户端与官方 yamabiko 核心（支持 all / self / core）
 tsb uninstall                # 彻底卸载客户端、核心与配置
 ```
 

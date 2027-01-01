@@ -32,7 +32,7 @@ func usage() {
   tsb setup <客户端> patch [路径]   路径 2：备份并无损修改已有配置
   tsb guide                    打印 v2rayN / Clash Verge 分流与防回环配置
   tsb log                      查看最近运行日志
-  tsb update                   更新官方 yamabiko 核心
+  tsb update [all|self|core]   检查并更新 tsb 客户端与 yamabiko 核心（默认 all，加 -f 强制重装）
   tsb uninstall [-y]           彻底卸载客户端、核心与配置
   tsb version                  显示版本
 
@@ -340,7 +340,7 @@ func menu(st *State) {
   7. 查看接入文字指引
   8. 修改设置（端口 / 路径数 / hop / FEC）
   9. 查看运行日志
- 10. 更新官方 yamabiko 核心
+ 10. 更新（tsb 客户端 / yamabiko 核心）
  11. 卸载客户端（清理核心与配置）
   0. 退出
 `)
@@ -389,32 +389,37 @@ func menu(st *State) {
 			fmt.Println(tailLog(40))
 			hr()
 		case "10":
-			cur := coreVersion()
-			latest := ghLatest(yamabikoRepo)
-			if latest == "" {
-				fail("拿不到最新版本号，请检查网络")
-			} else if cur == latest && !confirm("yamabiko 已经是最新 "+cur+"，还要重装？", false) {
-				// skip
-			} else {
-				wasUp := runningPID() > 0
-				stoppedOK := true
-				if wasUp {
-					if err := stopDaemon(); err != nil {
-						fail("%v", err)
-						stoppedOK = false
+			exeBefore, _ := resolveSelfUpdateTarget()
+			curCore := coreVersion()
+			if curCore == "" {
+				curCore = "未安装"
+			}
+			i := choose([]string{
+				"全部检查并更新（tsb + yamabiko）",
+				fmt.Sprintf("仅更新 tsb 客户端（当前 %s）", version),
+				fmt.Sprintf("仅更新官方 yamabiko 核心（当前 %s）", curCore),
+			}, 1)
+			if i < 0 {
+				continue
+			}
+			target := []string{"all", "self", "core"}[i]
+			updatedSelf, err := runUpdate(st, target, true, false)
+			if err != nil {
+				fail("%v", err)
+			}
+			if updatedSelf {
+				if canReexecSelf() {
+					if err != nil {
+						pause()
 					}
-				}
-				if stoppedOK {
-					if err := installCore(latest); err != nil {
-						fail("%v", err)
-					} else {
-						warnLinuxSetcapIfNeeded(st)
-						if wasUp {
-							if err := startDaemon(st); err != nil {
-								fail("重启失败：%v", err)
-							}
-						}
+					info("tsb 已更新，正在重新加载新版本...")
+					if rerr := reexecSelf(exeBefore); rerr != nil {
+						warn("自动重新加载失败（%v），请手动重新运行 tsb", rerr)
+						return
 					}
+				} else {
+					info("tsb 已更新，请重新运行 tsb 以使用新版本")
+					return
 				}
 			}
 		case "11":
@@ -479,6 +484,96 @@ func parseTestSpeedArgs(args []string) (int, error) {
 	}
 }
 
+func parseUpdateArgs(args []string) (target string, force bool, err error) {
+	for _, a := range args {
+		switch a {
+		case "-f", "--force":
+			force = true
+		case "all", "self", "tsb", "client", "core", "yamabiko":
+			if target != "" {
+				return "", false, fmt.Errorf("用法：tsb update [all|self|core] [--force]")
+			}
+			switch a {
+			case "all":
+				target = "all"
+			case "self", "tsb", "client":
+				target = "self"
+			case "core", "yamabiko":
+				target = "core"
+			}
+		default:
+			return "", false, fmt.Errorf("用法：tsb update [all|self|core] [--force]")
+		}
+	}
+	if target == "" {
+		target = "all"
+	}
+	return target, force, nil
+}
+
+func updateYamabikoCore(st *State, f *ghFetcher, interactive, force bool) error {
+	if f == nil {
+		f = newGHFetcher(st)
+	}
+	info("正在查询官方 yamabiko 最新版本...")
+	cur := coreVersion()
+	latest := f.latestTag(yamabikoRepo)
+	if latest == "" {
+		return fmt.Errorf("拿不到 yamabiko 最新版本号，请检查网络")
+	}
+	if cur == latest && !force {
+		if interactive {
+			if !confirm("yamabiko 已经是最新 "+cur+"，还要重装？", false) {
+				return nil
+			}
+		} else {
+			ok("yamabiko 已经是最新版本：%s", cur)
+			return nil
+		}
+	}
+	wasUp := runningPID() > 0
+	if wasUp {
+		if err := stopDaemon(); err != nil {
+			return err
+		}
+	}
+	if err := installCoreWithFetcher(f, latest); err != nil {
+		return err
+	}
+	warnLinuxSetcapIfNeeded(st)
+	if wasUp {
+		if err := startDaemon(st); err != nil {
+			return fmt.Errorf("重启失败：%v", err)
+		}
+	}
+	return nil
+}
+
+func runUpdate(st *State, target string, interactive, force bool) (bool, error) {
+	f := newGHFetcher(st)
+	switch target {
+	case "self":
+		return updateSelf(st, f, interactive, force)
+	case "core":
+		return false, updateYamabikoCore(st, f, interactive, force)
+	case "all":
+		updatedSelf, errSelf := updateSelf(st, f, interactive, force)
+		errCore := updateYamabikoCore(st, f, interactive, force)
+		switch {
+		case errSelf != nil && errCore != nil:
+			return updatedSelf, fmt.Errorf("更新 tsb 失败：%v；更新 yamabiko 失败：%v", errSelf, errCore)
+		case errSelf != nil:
+			return updatedSelf, fmt.Errorf("更新 tsb 失败：%v", errSelf)
+		case errCore != nil:
+			return updatedSelf, fmt.Errorf("更新 yamabiko 失败：%v", errCore)
+		default:
+			return updatedSelf, nil
+		}
+	default:
+		return false, fmt.Errorf("不支持的更新目标 %q", target)
+	}
+}
+
 func selectByName(st *State, name string) error {
 	for _, n := range st.Nodes {
 		if n.Name == name {
@@ -504,6 +599,7 @@ func main() {
 		}
 	}
 
+	cleanupOldSelfBinary()
 	st := loadState()
 	if len(args) == 0 {
 		menu(st)
@@ -616,23 +712,28 @@ func main() {
 	case "log":
 		fmt.Println(tailLog(60))
 	case "update":
-		wasUp := runningPID() > 0
-		if wasUp {
-			if err := stopDaemon(); err != nil {
-				fail("%v", err)
-				os.Exit(1)
-			}
-		}
-		if err := installCore(""); err != nil {
+		target, force, err := parseUpdateArgs(args[1:])
+		if err != nil {
 			fail("%v", err)
 			os.Exit(1)
 		}
-		warnLinuxSetcapIfNeeded(st)
-		if wasUp {
-			if err := startDaemon(st); err != nil {
-				fail("重启失败：%v", err)
+		if _, err := runUpdate(st, target, false, force); err != nil {
+			fail("%v", err)
+			os.Exit(1)
+		}
+	case "self-update":
+		force := false
+		for _, a := range args[1:] {
+			if a == "-f" || a == "--force" {
+				force = true
+			} else {
+				fail("用法：tsb self-update [--force]")
 				os.Exit(1)
 			}
+		}
+		if _, err := runUpdate(st, "self", false, force); err != nil {
+			fail("%v", err)
+			os.Exit(1)
 		}
 	case "uninstall":
 		yes := len(args) >= 2 && (args[1] == "-y" || args[1] == "--yes")

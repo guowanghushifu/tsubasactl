@@ -97,22 +97,7 @@ func minFakeTCPCoreVersion() string {
 }
 
 func ghLatest(repo string) string {
-	c := &http.Client{
-		Timeout: 20 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := c.Get("https://github.com/" + repo + "/releases/latest")
-	if err != nil {
-		return ""
-	}
-	resp.Body.Close()
-	loc := resp.Header.Get("Location")
-	if i := strings.LastIndex(loc, "/tag/"); i >= 0 {
-		return strings.TrimPrefix(loc[i+5:], "v")
-	}
-	return ""
+	return newGHFetcher(nil).latestTag(repo)
 }
 
 func yamabikoAssetURL(ver string) (string, bool, error) {
@@ -145,9 +130,16 @@ func ensureCore() error {
 }
 
 func installCore(ver string) error {
+	return installCoreWithFetcher(newGHFetcher(nil), ver)
+}
+
+func installCoreWithFetcher(f *ghFetcher, ver string) error {
+	if f == nil {
+		f = newGHFetcher(nil)
+	}
 	if ver == "" {
 		info("正在查询官方 yamabiko 最新版本...")
-		ver = ghLatest(yamabikoRepo)
+		ver = f.latestTag(yamabikoRepo)
 	}
 	if ver == "" {
 		return errors.New("拿不到 yamabiko 最新版本号，请检查能否访问 GitHub")
@@ -159,8 +151,7 @@ func installCore(ver string) error {
 	info("下载官方 yamabiko %s (%s/%s)", ver, runtime.GOOS, runtime.GOARCH)
 	info("许可说明：上游 yamabiko / tsubasa 为 PolyForm Noncommercial 非商业许可，仅限个人非商业使用")
 
-	c := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := c.Get(u)
+	resp, err := f.get(u, 5*time.Minute, false)
 	if err != nil {
 		return fmt.Errorf("下载失败：%v", err)
 	}

@@ -197,3 +197,28 @@ func runWithSudo(subArgs []string) error {
 func removeSelfBinary(exe string) error {
 	return os.Remove(exe)
 }
+
+func replaceSelfBinary(tmpPath, dstPath string) error {
+	if fi, err := os.Stat(dstPath); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			_ = os.Chown(tmpPath, int(st.Uid), int(st.Gid))
+		}
+	}
+	return os.Rename(tmpPath, dstPath)
+}
+
+func cleanupOldSelfBinary() {}
+
+func canReexecSelf() bool { return true }
+
+func reexecSelf(targetPath string) error {
+	exe := strings.TrimSpace(targetPath)
+	if exe == "" {
+		p, err := os.Executable()
+		if err != nil || p == "" {
+			return fmt.Errorf("无法定位当前程序路径：%v", err)
+		}
+		exe = strings.TrimSuffix(p, " (deleted)")
+	}
+	return syscall.Exec(exe, os.Args, os.Environ())
+}
