@@ -26,7 +26,7 @@ func usage() {
   tsb stop                     停止后台代理
   tsb restart                  重启后台代理
   tsb status                   查看当前状态
-  tsb test [--speed [10|100]]  测出口 IP 与延迟（加 --speed 顺带跑 10MB/100MB 测速）
+  tsb test [--speed [10|100]]  测出口 IP 与延迟（--speed 测速，403 自动切换就近节点）
   tsb setup                    一键配置第三方客户端（sing-box / Clash / v2rayN）
   tsb setup <客户端> new [路径]     路径 1：零配置生成完整可用配置
   tsb setup <客户端> patch [路径]   路径 2：备份并无损修改已有配置
@@ -310,8 +310,8 @@ func printGuide(st *State) {
 func menuChooseSpeedMB() int {
 	i := choose([]string{
 		"仅测出口 IP 与首包延迟（不测速）",
-		"顺带 10 MB 单线程下载测速（Cloudflare）",
-		"顺带 100 MB 单线程下载测速（Cloudflare）",
+		"顺带 10 MB 单线程下载测速（Cloudflare / 403 自动切换）",
+		"顺带 100 MB 单线程下载测速（Cloudflare / 403 自动切换）",
 	}, 1)
 	switch i {
 	case 0:

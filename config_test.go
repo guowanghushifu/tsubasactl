@@ -278,7 +278,7 @@ func TestSpeedTestParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("speedTestParams(10) error: %v", err)
 	}
-	if s10.URL != "https://speed.cloudflare.com/__down?bytes=10000000" || s10.Chunks != 1 || s10.Timeout != 40*time.Second {
+	if s10.Label != "Cloudflare" || s10.URL != "https://speed.cloudflare.com/__down?bytes=10000000" || s10.Chunks != 1 || s10.Timeout != 40*time.Second {
 		t.Fatalf("speedTestParams(10) = %+v", s10)
 	}
 
@@ -286,7 +286,7 @@ func TestSpeedTestParams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("speedTestParams(100) error: %v", err)
 	}
-	if s100.URL != "https://speed.cloudflare.com/__down?bytes=50000000" || s100.Chunks != 2 || s100.Timeout != 120*time.Second {
+	if s100.Label != "Cloudflare" || s100.URL != "https://speed.cloudflare.com/__down?bytes=50000000" || s100.Chunks != 2 || s100.Timeout != 120*time.Second {
 		t.Fatalf("speedTestParams(100) = %+v", s100)
 	}
 
@@ -294,6 +294,136 @@ func TestSpeedTestParams(t *testing.T) {
 		if _, err := speedTestParams(invalid); err == nil {
 			t.Errorf("speedTestParams(%d) expected error, got nil", invalid)
 		}
+	}
+}
+
+func TestSelectVultrFallback(t *testing.T) {
+	cases := []struct {
+		loc, colo, wantLabel, wantSub string
+	}{
+		{"JP", "NRT", "Vultr 东京", "hnd-jp-ping.vultr.com"},
+		{"TW", "TPE", "Vultr 东京", "hnd-jp-ping.vultr.com"},
+		{"HK", "HKG", "Vultr 东京", "hnd-jp-ping.vultr.com"},
+		{"KR", "ICN", "Vultr 首尔", "sel-kor-ping.vultr.com"},
+		{"SG", "SIN", "Vultr 新加坡", "sgp-ping.vultr.com"},
+		{"AU", "SYD", "Vultr 悉尼", "syd-au-ping.vultr.com"},
+		{"GB", "LHR", "Vultr 伦敦", "lon-gb-ping.vultr.com"},
+		{"NL", "AMS", "Vultr 阿姆斯特丹", "ams-nl-ping.vultr.com"},
+		{"DE", "FRA", "Vultr 法兰克福", "fra-de-ping.vultr.com"},
+		{"US", "SJC", "Vultr 硅谷", "sjo-ca-us-ping.vultr.com"},
+		{"US", "LAX", "Vultr 洛杉矶", "lax-ca-us-ping.vultr.com"},
+		{"US", "EWR", "Vultr 新泽西", "nj-us-ping.vultr.com"},
+		{"US", "", "Vultr 洛杉矶", "lax-ca-us-ping.vultr.com"},
+		{"BR", "GRU", "Vultr 新泽西", "nj-us-ping.vultr.com"},
+		{"", "", "Vultr 洛杉矶", "lax-ca-us-ping.vultr.com"},
+	}
+	for _, tc := range cases {
+		s10 := vultrFallbackSpec(10, tc.loc, tc.colo)
+		if s10.Label != tc.wantLabel || !strings.Contains(s10.URL, tc.wantSub) ||
+			s10.Range != "bytes=0-9999999" || s10.MaxBytes != 10_000_000 || s10.Timeout != 40*time.Second {
+			t.Errorf("vultrFallbackSpec(10, %q, %q) = %+v", tc.loc, tc.colo, s10)
+		}
+		s100 := vultrFallbackSpec(100, tc.loc, tc.colo)
+		if s100.Label != tc.wantLabel || !strings.Contains(s100.URL, tc.wantSub) ||
+			s100.Range != "" || s100.MaxBytes != 0 || s100.Timeout != 120*time.Second {
+			t.Errorf("vultrFallbackSpec(100, %q, %q) = %+v", tc.loc, tc.colo, s100)
+		}
+	}
+}
+
+func TestRunSpeedDownloadRange(t *testing.T) {
+	// 1. Range request returning 206 Partial Content
+	var gotRange string
+	srv206 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRange = r.Header.Get("Range")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(bytes.Repeat([]byte("r"), 1024))
+	}))
+	defer srv206.Close()
+
+	n, _, err := runSpeedDownload(context.Background(), srv206.Client(), speedTestSpec{
+		URL:      srv206.URL,
+		Chunks:   1,
+		Range:    "bytes=0-1023",
+		MaxBytes: 1024,
+		Timeout:  10 * time.Second,
+	})
+	if err != nil || gotRange != "bytes=0-1023" || n != 1024 {
+		t.Fatalf("206 range got n=%d range=%q err=%v", n, gotRange, err)
+	}
+
+	// 2. Range request falling back to 200 OK capped by MaxBytes
+	srv200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("f"), 4096))
+	}))
+	defer srv200.Close()
+
+	n2, _, err := runSpeedDownload(context.Background(), srv200.Client(), speedTestSpec{
+		URL:      srv200.URL,
+		Chunks:   1,
+		Range:    "bytes=0-511",
+		MaxBytes: 512,
+		Timeout:  10 * time.Second,
+	})
+	if err != nil || n2 != 512 {
+		t.Fatalf("200 capped range got n=%d err=%v", n2, err)
+	}
+}
+
+func TestRunSpeedWithFallback(t *testing.T) {
+	fbPayload := bytes.Repeat([]byte("v"), 64*1024)
+	fbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(fbPayload)
+	}))
+	defer fbSrv.Close()
+	fbSpec := speedTestSpec{Label: "Vultr 东京", URL: fbSrv.URL, Chunks: 1, Timeout: 10 * time.Second}
+
+	// 1. 403 triggers fallback
+	p403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer p403.Close()
+	n, _, lbl, err := runSpeedWithFallback(fbSrv.Client(), speedTestSpec{Label: "Cloudflare", URL: p403.URL, Chunks: 1, Timeout: 10 * time.Second}, fbSpec)
+	if err != nil || lbl != "Vultr 东京" || n != int64(len(fbPayload)) {
+		t.Fatalf("403 fallback got (%d, %q, %v)", n, lbl, err)
+	}
+
+	// 2. 429 triggers fallback
+	p429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer p429.Close()
+	n, _, lbl, err = runSpeedWithFallback(fbSrv.Client(), speedTestSpec{Label: "Cloudflare", URL: p429.URL, Chunks: 1, Timeout: 10 * time.Second}, fbSpec)
+	if err != nil || lbl != "Vultr 东京" || n != int64(len(fbPayload)) {
+		t.Fatalf("429 fallback got (%d, %q, %v)", n, lbl, err)
+	}
+
+	// 3. 200 on chunk 1 then 403 on chunk 2 triggers fallback
+	var hits atomic.Int32
+	pPart := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("c"), 1024))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer pPart.Close()
+	n, _, lbl, err = runSpeedWithFallback(fbSrv.Client(), speedTestSpec{Label: "Cloudflare", URL: pPart.URL, Chunks: 2, Timeout: 10 * time.Second}, fbSpec)
+	if err != nil || lbl != "Vultr 东京" || n != int64(len(fbPayload)) {
+		t.Fatalf("chunk2-403 fallback got (%d, %q, %v)", n, lbl, err)
+	}
+
+	// 4. 404 does NOT trigger fallback
+	p404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer p404.Close()
+	n, _, lbl, err = runSpeedWithFallback(fbSrv.Client(), speedTestSpec{Label: "Cloudflare", URL: p404.URL, Chunks: 1, Timeout: 10 * time.Second}, fbSpec)
+	if err == nil || lbl != "Cloudflare" || n != 0 {
+		t.Fatalf("404 should not fallback, got (%d, %q, %v)", n, lbl, err)
 	}
 }
 

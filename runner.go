@@ -422,25 +422,49 @@ func socksHTTPClient(proxyAddr string, timeout time.Duration) *http.Client {
 
 const cloudflareSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=%d"
 
+type httpStatusError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("测速服务返回异常状态：%s", e.Status)
+}
+
+func shouldFallbackSpeedTest(err error) bool {
+	var stErr *httpStatusError
+	if !errors.As(err, &stErr) {
+		return false
+	}
+	return stErr.StatusCode == http.StatusForbidden ||
+		stErr.StatusCode == http.StatusTooManyRequests ||
+		stErr.StatusCode >= 500
+}
+
 // speedTestSpec 描述单线程下载测速计划。
 // Cloudflare speed.cloudflare.com/__down 对单次 >= 100 MB 的直接请求会返回 403，
 // 因此 100 MB 测速在同一 keep-alive 连接上顺序下载 2 个 50 MB 分片。
 type speedTestSpec struct {
-	URL     string
-	Chunks  int
-	Timeout time.Duration
+	Label    string
+	URL      string
+	Chunks   int
+	Range    string // 可选 HTTP Range，例如 "bytes=0-9999999"
+	MaxBytes int64  // 可选读取字节上限（用于 Range 回退 200 场景）
+	Timeout  time.Duration
 }
 
 func speedTestParams(sizeMB int) (speedTestSpec, error) {
 	switch sizeMB {
 	case 10:
 		return speedTestSpec{
+			Label:   "Cloudflare",
 			URL:     fmt.Sprintf(cloudflareSpeedTestURL, 10*1_000_000),
 			Chunks:  1,
 			Timeout: 40 * time.Second,
 		}, nil
 	case 100:
 		return speedTestSpec{
+			Label:   "Cloudflare",
 			URL:     fmt.Sprintf(cloudflareSpeedTestURL, 50*1_000_000),
 			Chunks:  2,
 			Timeout: 120 * time.Second,
@@ -450,24 +474,98 @@ func speedTestParams(sizeMB int) (speedTestSpec, error) {
 	}
 }
 
+func vultrFallbackSpec(sizeMB int, loc, colo string) speedTestSpec {
+	loc = strings.ToUpper(strings.TrimSpace(loc))
+	colo = strings.ToUpper(strings.TrimSpace(colo))
+
+	label := "Vultr 洛杉矶"
+	rawURL := "https://lax-ca-us-ping.vultr.com/vultr.com.100MB.bin"
+
+	switch loc {
+	case "US", "CA":
+		switch colo {
+		case "SJC", "SFO", "SMF":
+			label = "Vultr 硅谷"
+			rawURL = "https://sjo-ca-us-ping.vultr.com/vultr.com.100MB.bin"
+		case "EWR", "JFK", "LGA", "IAD", "DCA", "BOS", "PHL", "ATL", "MIA", "ORD", "DTW",
+			"YYZ", "YUL", "CLT", "RDU", "BNA", "IND", "CMH", "PIT", "DFW", "IAH", "MSP", "MCI", "STL":
+			label = "Vultr 新泽西"
+			rawURL = "https://nj-us-ping.vultr.com/vultr.com.100MB.bin"
+		default:
+			label = "Vultr 洛杉矶"
+			rawURL = "https://lax-ca-us-ping.vultr.com/vultr.com.100MB.bin"
+		}
+	case "JP", "TW", "HK", "MO":
+		label = "Vultr 东京"
+		rawURL = "https://hnd-jp-ping.vultr.com/vultr.com.100MB.bin"
+	case "KR":
+		label = "Vultr 首尔"
+		rawURL = "https://sel-kor-ping.vultr.com/vultr.com.100MB.bin"
+	case "SG", "MY", "TH", "VN", "ID", "PH", "IN":
+		label = "Vultr 新加坡"
+		rawURL = "https://sgp-ping.vultr.com/vultr.com.100MB.bin"
+	case "AU", "NZ":
+		label = "Vultr 悉尼"
+		rawURL = "https://syd-au-ping.vultr.com/vultr.com.100MB.bin"
+	case "GB", "IE":
+		label = "Vultr 伦敦"
+		rawURL = "https://lon-gb-ping.vultr.com/vultr.com.100MB.bin"
+	case "NL", "BE", "LU":
+		label = "Vultr 阿姆斯特丹"
+		rawURL = "https://ams-nl-ping.vultr.com/vultr.com.100MB.bin"
+	case "DE", "FR", "CH", "AT", "IT", "ES", "PT", "PL", "CZ", "SE", "NO", "FI", "DK",
+		"RU", "UA", "RO", "BG", "HU", "GR", "TR", "IL", "AE", "ZA":
+		label = "Vultr 法兰克福"
+		rawURL = "https://fra-de-ping.vultr.com/vultr.com.100MB.bin"
+	case "MX", "BR", "AR", "CL", "CO", "PE":
+		label = "Vultr 新泽西"
+		rawURL = "https://nj-us-ping.vultr.com/vultr.com.100MB.bin"
+	}
+
+	spec := speedTestSpec{
+		Label:   label,
+		URL:     rawURL,
+		Chunks:  1,
+		Timeout: 120 * time.Second,
+	}
+	if sizeMB <= 10 {
+		spec.Range = "bytes=0-9999999"
+		spec.MaxBytes = 10_000_000
+		spec.Timeout = 40 * time.Second
+	}
+	return spec
+}
+
 func runSpeedDownload(ctx context.Context, client *http.Client, spec speedTestSpec) (int64, time.Duration, error) {
 	st0 := time.Now()
 	var total int64
-	for i := 0; i < spec.Chunks; i++ {
+	chunks := spec.Chunks
+	if chunks <= 0 {
+		chunks = 1
+	}
+	for i := 0; i < chunks; i++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
 		if err != nil {
 			return total, time.Since(st0), fmt.Errorf("构造测速请求失败：%v", err)
+		}
+		if spec.Range != "" {
+			req.Header.Set("Range", spec.Range)
 		}
 		sresp, err := client.Do(req)
 		if err != nil {
 			return total, time.Since(st0), fmt.Errorf("测速请求失败：%v", err)
 		}
-		if sresp.StatusCode != http.StatusOK {
+		statusOK := sresp.StatusCode == http.StatusOK || (spec.Range != "" && sresp.StatusCode == http.StatusPartialContent)
+		if !statusOK {
 			_, _ = io.Copy(io.Discard, io.LimitReader(sresp.Body, 4096))
 			sresp.Body.Close()
-			return total, time.Since(st0), fmt.Errorf("测速服务返回异常状态：%s", sresp.Status)
+			return total, time.Since(st0), &httpStatusError{StatusCode: sresp.StatusCode, Status: sresp.Status}
 		}
-		n, copyErr := io.Copy(io.Discard, sresp.Body)
+		var body io.Reader = sresp.Body
+		if spec.MaxBytes > 0 {
+			body = io.LimitReader(sresp.Body, spec.MaxBytes)
+		}
+		n, copyErr := io.Copy(io.Discard, body)
 		sresp.Body.Close()
 		total += n
 		if copyErr != nil {
@@ -475,6 +573,23 @@ func runSpeedDownload(ctx context.Context, client *http.Client, spec speedTestSp
 		}
 	}
 	return total, time.Since(st0), nil
+}
+
+func runSpeedWithFallback(client *http.Client, primary, fallback speedTestSpec) (int64, time.Duration, string, error) {
+	ctx1, cancel1 := context.WithTimeout(context.Background(), primary.Timeout)
+	n, dur, err := runSpeedDownload(ctx1, client, primary)
+	cancel1()
+	if err == nil {
+		return n, dur, primary.Label, nil
+	}
+	if fallback.URL != "" && shouldFallbackSpeedTest(err) {
+		warn("%s 测速受限（%v），自动切换至 %s 重试...", primary.Label, err, fallback.Label)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), fallback.Timeout)
+		n2, dur2, err2 := runSpeedDownload(ctx2, client, fallback)
+		cancel2()
+		return n2, dur2, fallback.Label, err2
+	}
+	return n, dur, primary.Label, err
 }
 
 func testProxy(st *State, speedMB int) error {
@@ -502,20 +617,19 @@ func testProxy(st *State, speedMB int) error {
 	if speedMB <= 0 {
 		return nil
 	}
-	spec, err := speedTestParams(speedMB)
+	primary, err := speedTestParams(speedMB)
 	if err != nil {
 		return err
 	}
-	if spec.Chunks > 1 {
-		info("正在从 Cloudflare 下载 %d MB 测速文件（%d×%d MB 顺序分片）...", speedMB, spec.Chunks, speedMB/spec.Chunks)
+	fallback := vultrFallbackSpec(speedMB, kv["loc"], kv["colo"])
+	if primary.Chunks > 1 {
+		info("正在从 Cloudflare 下载 %d MB 测速文件（%d×%d MB 顺序分片）...", speedMB, primary.Chunks, speedMB/primary.Chunks)
 	} else {
 		info("正在从 Cloudflare 下载 %d MB 测速文件...", speedMB)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), spec.Timeout)
-	defer cancel()
 	sclient := socksHTTPClient(st.Settings.ListenAddr, 0)
 	defer sclient.CloseIdleConnections()
-	n, dur, err := runSpeedDownload(ctx, sclient, spec)
+	n, dur, usedLabel, err := runSpeedWithFallback(sclient, primary, fallback)
 	if err != nil && n == 0 {
 		return err
 	}
@@ -527,7 +641,7 @@ func testProxy(st *State, speedMB int) error {
 		sec = 1e-6
 	}
 	mbps := float64(n) * 8 / sec / 1e6
-	ok("单线程测速：%.1f Mbps（下载 %.1f MB，耗时 %.1f 秒）", mbps, float64(n)/1e6, dur.Seconds())
+	ok("单线程测速（%s）：%.1f Mbps（下载 %.1f MB，耗时 %.1f 秒）", usedLabel, mbps, float64(n)/1e6, dur.Seconds())
 	return nil
 }
 
