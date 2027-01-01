@@ -89,7 +89,7 @@ curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download
 tsb                          # 打开交互菜单
 tsb add 'tsubasa://...'      # 添加单条链接或 base64/多行订阅地址
 tsb start                    # 后台启动，默认监听 127.0.0.1:1080 混合代理
-tsb test --speed             # 测出口 IP、首包延迟和 10 MB 单线程下载速度
+tsb test --speed             # 测出口 IP、首包延迟和 10 MB 单线程下载速度（可用 --speed 100 测 100 MB）
 tsb setup                    # 一键配置第三方客户端（sing-box / Clash / v2rayN）
 tsb guide                    # 打印带当前节点 IP 的 v2rayN 和 Clash 文字配置
 tsb stop                     # 停止后台代理

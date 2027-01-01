@@ -420,7 +420,20 @@ func socksHTTPClient(proxyAddr string, timeout time.Duration) *http.Client {
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
-func testProxy(st *State, withSpeed bool) error {
+const cloudflareSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=%d"
+
+func speedTestParams(sizeMB int) (string, time.Duration, error) {
+	switch sizeMB {
+	case 10:
+		return fmt.Sprintf(cloudflareSpeedTestURL, 10*1_000_000), 40 * time.Second, nil
+	case 100:
+		return fmt.Sprintf(cloudflareSpeedTestURL, 100*1_000_000), 120 * time.Second, nil
+	default:
+		return "", 0, fmt.Errorf("不支持的测速大小：%d MB（仅支持 10 或 100）", sizeMB)
+	}
+}
+
+func testProxy(st *State, speedMB int) error {
 	if !tcpReachable(st.Settings.ListenAddr) {
 		return fmt.Errorf("本地代理 %s 未监听，请先启动代理", st.Settings.ListenAddr)
 	}
@@ -442,23 +455,37 @@ func testProxy(st *State, withSpeed bool) error {
 	ok("代理连通正常！出口 IP：%s   地区：%s (%s)   首包耗时：%d ms",
 		kv["ip"], kv["loc"], kv["colo"], ttfb.Milliseconds())
 
-	if !withSpeed {
+	if speedMB <= 0 {
 		return nil
 	}
-	info("正在下载 10 MB 测速文件...")
-	sclient := socksHTTPClient(st.Settings.ListenAddr, 40*time.Second)
+	dlURL, timeout, err := speedTestParams(speedMB)
+	if err != nil {
+		return err
+	}
+	info("正在从 Cloudflare 下载 %d MB 测速文件...", speedMB)
+	sclient := socksHTTPClient(st.Settings.ListenAddr, timeout)
 	st0 := time.Now()
-	sresp, err := sclient.Get("https://speed.cloudflare.com/__down?bytes=10000000")
+	sresp, err := sclient.Get(dlURL)
 	if err != nil {
 		return fmt.Errorf("测速请求失败：%v", err)
 	}
 	defer sresp.Body.Close()
+	if sresp.StatusCode != http.StatusOK {
+		return fmt.Errorf("测速服务返回异常状态：%s", sresp.Status)
+	}
 	n, err := io.Copy(io.Discard, sresp.Body)
 	dur := time.Since(st0)
 	if err != nil && n == 0 {
 		return fmt.Errorf("测速中断：%v", err)
 	}
-	mbps := float64(n) * 8 / dur.Seconds() / 1e6
+	if err != nil {
+		warn("测速未完整下载（%v），以下按已下载数据计算", err)
+	}
+	sec := dur.Seconds()
+	if sec <= 0 {
+		sec = 1e-6
+	}
+	mbps := float64(n) * 8 / sec / 1e6
 	ok("单线程测速：%.1f Mbps（下载 %.1f MB，耗时 %.1f 秒）", mbps, float64(n)/1e6, dur.Seconds())
 	return nil
 }

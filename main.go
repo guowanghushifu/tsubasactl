@@ -26,7 +26,7 @@ func usage() {
   tsb stop                     停止后台代理
   tsb restart                  重启后台代理
   tsb status                   查看当前状态
-  tsb test [--speed]           测出口 IP 与延迟（加 --speed 顺带跑 10MB 测速）
+  tsb test [--speed [10|100]]  测出口 IP 与延迟（加 --speed 顺带跑 10MB/100MB 测速）
   tsb setup                    一键配置第三方客户端（sing-box / Clash / v2rayN）
   tsb setup <客户端> new [路径]     路径 1：零配置生成完整可用配置
   tsb setup <客户端> patch [路径]   路径 2：备份并无损修改已有配置
@@ -307,6 +307,24 @@ func printGuide(st *State) {
 	hr()
 }
 
+func menuChooseSpeedMB() int {
+	i := choose([]string{
+		"仅测出口 IP 与首包延迟（不测速）",
+		"顺带 10 MB 单线程下载测速（Cloudflare）",
+		"顺带 100 MB 单线程下载测速（Cloudflare）",
+	}, 1)
+	switch i {
+	case 0:
+		return 0
+	case 1:
+		return 10
+	case 2:
+		return 100
+	default:
+		return -1
+	}
+}
+
 func menu(st *State) {
 	for {
 		fmt.Println()
@@ -352,8 +370,11 @@ func menu(st *State) {
 				}
 			}
 		case "5":
-			withSpeed := confirm("顺带跑一次 10 MB 单线程下载测速？", false)
-			if err := testProxy(st, withSpeed); err != nil {
+			speedMB := menuChooseSpeedMB()
+			if speedMB < 0 {
+				continue
+			}
+			if err := testProxy(st, speedMB); err != nil {
 				fail("%v", err)
 			}
 		case "6":
@@ -409,6 +430,52 @@ func menu(st *State) {
 			continue
 		}
 		pause()
+	}
+}
+
+func parseSpeedSizeMB(raw string) (int, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasSuffix(s, "mb") {
+		s = strings.TrimSuffix(s, "mb")
+	} else if strings.HasSuffix(s, "m") {
+		s = strings.TrimSuffix(s, "m")
+	}
+	switch s {
+	case "10":
+		return 10, nil
+	case "100":
+		return 100, nil
+	default:
+		return 0, fmt.Errorf("测速大小仅支持 10 或 100（MB），例如：tsb test --speed 100")
+	}
+}
+
+func parseTestSpeedArgs(args []string) (int, error) {
+	if len(args) == 0 {
+		return 0, nil
+	}
+	a0 := args[0]
+	switch {
+	case a0 == "--speed" || a0 == "-s":
+		if len(args) == 1 {
+			return 10, nil
+		}
+		if len(args) == 2 {
+			return parseSpeedSizeMB(args[1])
+		}
+		return 0, fmt.Errorf("用法：tsb test [--speed [10|100]]")
+	case strings.HasPrefix(a0, "--speed="):
+		if len(args) != 1 {
+			return 0, fmt.Errorf("用法：tsb test [--speed [10|100]]")
+		}
+		return parseSpeedSizeMB(strings.TrimPrefix(a0, "--speed="))
+	case strings.HasPrefix(a0, "-s="):
+		if len(args) != 1 {
+			return 0, fmt.Errorf("用法：tsb test [--speed [10|100]]")
+		}
+		return parseSpeedSizeMB(strings.TrimPrefix(a0, "-s="))
+	default:
+		return 0, fmt.Errorf("用法：tsb test [--speed [10|100]]")
 	}
 }
 
@@ -530,8 +597,12 @@ func main() {
 	case "status":
 		statusLine(st)
 	case "test":
-		withSpeed := len(args) >= 2 && (args[1] == "--speed" || args[1] == "-s")
-		if err := testProxy(st, withSpeed); err != nil {
+		speedMB, err := parseTestSpeedArgs(args[1:])
+		if err != nil {
+			fail("%v", err)
+			os.Exit(1)
+		}
+		if err := testProxy(st, speedMB); err != nil {
 			fail("%v", err)
 			os.Exit(1)
 		}

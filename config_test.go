@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseURIAndRenderTOML(t *testing.T) {
@@ -264,5 +265,76 @@ func TestIsUnsafeRemoveDir(t *testing.T) {
 	}
 	if isUnsafeRemoveDir(t.TempDir()) {
 		t.Errorf("临时目录不应被误判为高危")
+	}
+}
+
+func TestSpeedTestParams(t *testing.T) {
+	u10, to10, err := speedTestParams(10)
+	if err != nil {
+		t.Fatalf("speedTestParams(10) error: %v", err)
+	}
+	if u10 != "https://speed.cloudflare.com/__down?bytes=10000000" || to10 != 40*time.Second {
+		t.Fatalf("speedTestParams(10) = (%q, %v)", u10, to10)
+	}
+
+	u100, to100, err := speedTestParams(100)
+	if err != nil {
+		t.Fatalf("speedTestParams(100) error: %v", err)
+	}
+	if u100 != "https://speed.cloudflare.com/__down?bytes=100000000" || to100 != 120*time.Second {
+		t.Fatalf("speedTestParams(100) = (%q, %v)", u100, to100)
+	}
+
+	for _, invalid := range []int{0, -1, 50} {
+		if _, _, err := speedTestParams(invalid); err == nil {
+			t.Errorf("speedTestParams(%d) expected error, got nil", invalid)
+		}
+	}
+}
+
+func TestParseTestSpeedArgs(t *testing.T) {
+	valid := []struct {
+		args []string
+		want int
+	}{
+		{nil, 0},
+		{[]string{}, 0},
+		{[]string{"--speed"}, 10},
+		{[]string{"-s"}, 10},
+		{[]string{"--speed", "10"}, 10},
+		{[]string{"--speed=10"}, 10},
+		{[]string{"--speed", "10MB"}, 10},
+		{[]string{"-s", "10m"}, 10},
+		{[]string{"-s=10mb"}, 10},
+		{[]string{"--speed", "100"}, 100},
+		{[]string{"--speed=100"}, 100},
+		{[]string{"--speed", "100MB"}, 100},
+		{[]string{"-s", "100m"}, 100},
+		{[]string{"-s=100mb"}, 100},
+	}
+	for _, tc := range valid {
+		got, err := parseTestSpeedArgs(tc.args)
+		if err != nil {
+			t.Errorf("parseTestSpeedArgs(%v) unexpected error: %v", tc.args, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("parseTestSpeedArgs(%v) = %d, want %d", tc.args, got, tc.want)
+		}
+	}
+
+	invalid := [][]string{
+		{"--speed", "50"},
+		{"--speed="},
+		{"-s="},
+		{"--speed", "100mmb"},
+		{"--other"},
+		{"--speed", "10", "extra"},
+		{"--speed=10", "extra"},
+	}
+	for _, args := range invalid {
+		if got, err := parseTestSpeedArgs(args); err == nil {
+			t.Errorf("parseTestSpeedArgs(%v) expected error, got %d", args, got)
+		}
 	}
 }
