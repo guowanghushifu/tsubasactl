@@ -15,7 +15,7 @@ ROUTE_BIN="/usr/local/libexec/tsubasa-route"
 SVC_NAME="tsubasa-tun"
 TSB_GROUP="tsubasa"
 TS_REPO="AFK-in-RL/tsubasa"
-SCRIPT_REV="202701011"
+SCRIPT_REV="202701021"
 RELEASE_BASE="https://github.com/guowanghushifu/tsubasactl/releases/latest/download"
 RAW_SCRIPT_URL="https://raw.githubusercontent.com/guowanghushifu/tsubasactl/main/server.sh"
 SCRIPT_URL="${TSUBASA_SCRIPT_URL:-${RELEASE_BASE}/server.sh}"
@@ -1164,14 +1164,14 @@ show_info() {
 		fi
 		printf 'password     = "%s"\n' "$TS_PASSWORD"
 		printf 'exits        = ["%s=%s"]\n' "$_host" "$_hp"
-		printf 'socks-listen = "127.0.0.1:1080"\n'
+		printf 'socks-listen = "127.0.0.1:5678"\n'
 		printf 'control      = "unix:yamabiko.sock"\n'
 		if [ "$TS_TRANSPORT" = "faketcp" ]; then
 			printf 'transport    = "faketcp"\n'
 		elif [ "$TS_TRANSPORT" = "auto" ]; then
 			printf 'transport    = "faketcp-auto"\n'
 		fi
-		printf 'paths        = 1\n'
+		printf 'paths        = 4\n'
 		if [ "$TS_TRANSPORT" = "udp" ]; then
 			printf 'hop          = "10m"\n'
 		fi
@@ -1192,7 +1192,7 @@ show_info() {
 		printf 'nodes    = ["%s"]\n' "$_uri"
 		printf 'tun-addr = "%s.2/24"\n' "${_tun4%.*}"
 		printf 'control  = "unix:yamabiko.sock"\n'
-		printf 'paths    = 1\n'
+		printf 'paths    = 4\n'
 		if [ "$TS_TRANSPORT" = "udp" ]; then
 			printf 'hop      = "10m"\n'
 		fi

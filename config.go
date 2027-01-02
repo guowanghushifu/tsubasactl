@@ -30,9 +30,15 @@ type Node struct {
 	Via        string   `json:"via,omitempty"`
 }
 
+const (
+	defaultListenPort = 5678
+	defaultListenAddr = "127.0.0.1:5678"
+	defaultPaths      = 4
+)
+
 type Settings struct {
-	ListenAddr  string `json:"listen_addr"`            // 默认 127.0.0.1:1080
-	Paths       int    `json:"paths"`                  // 默认 1
+	ListenAddr  string `json:"listen_addr"`            // 默认 127.0.0.1:5678
+	Paths       int    `json:"paths"`                  // 默认 4
 	Hop         string `json:"hop"`                    // 默认 10m，空表示关闭
 	FEC         bool   `json:"fec"`                    // 默认 true
 	GitHubProxy bool   `json:"github_proxy,omitempty"` // 默认 false，开启后走 https://v4.gh-proxy.org 加速 GitHub 下载
@@ -46,8 +52,8 @@ type State struct {
 
 func defaultSettings() Settings {
 	return Settings{
-		ListenAddr: "127.0.0.1:1080",
-		Paths:      1,
+		ListenAddr: defaultListenAddr,
+		Paths:      defaultPaths,
 		Hop:        "10m",
 		FEC:        true,
 	}
@@ -80,10 +86,10 @@ func loadState() *State {
 		return &State{Settings: defaultSettings()}
 	}
 	if st.Settings.ListenAddr == "" {
-		st.Settings.ListenAddr = "127.0.0.1:1080"
+		st.Settings.ListenAddr = defaultListenAddr
 	}
 	if st.Settings.Paths <= 0 {
-		st.Settings.Paths = 1
+		st.Settings.Paths = defaultPaths
 	}
 	return st
 }

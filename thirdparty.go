@@ -38,14 +38,14 @@ func buildClientTarget(st *State) (clientTarget, error) {
 	}
 	sh, spStr, err := net.SplitHostPort(st.Settings.ListenAddr)
 	if err != nil {
-		sh, spStr = "127.0.0.1", "1080"
+		sh, spStr = "127.0.0.1", strconv.Itoa(defaultListenPort)
 	}
 	if sh == "" || sh == "0.0.0.0" || sh == "::" {
 		sh = "127.0.0.1"
 	}
 	sp, err := strconv.Atoi(spStr)
 	if err != nil || sp <= 0 {
-		sp = 1080
+		sp = defaultListenPort
 	}
 
 	host := strings.Trim(n.Host(), "[]")

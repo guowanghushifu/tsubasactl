@@ -15,7 +15,7 @@ func sampleTarget() clientTarget {
 		SrvHost:   "23.238.13.36",
 		SrvCIDRs:  []string{"23.238.13.36/32"},
 		SocksHost: "127.0.0.1",
-		SocksPort: 1080,
+		SocksPort: 5678,
 	}
 }
 
@@ -131,7 +131,7 @@ func TestV2rayNNewAndPatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setupV2rayNNew: %v", err)
 	}
-	if !strings.HasPrefix(link, "socks://127.0.0.1:1080#") {
+	if !strings.HasPrefix(link, "socks://127.0.0.1:5678#") {
 		t.Fatalf("unexpected socks link: %s", link)
 	}
 	for _, fn := range []string{"socks-link.txt", "routing-rules.json", "custom-singbox.json", "README.txt"} {
@@ -172,5 +172,39 @@ func TestV2rayNNewAndPatch(t *testing.T) {
 	rb, _ := os.ReadFile(rulesPath)
 	if !strings.Contains(string(rb), "23.238.13.36/32") {
 		t.Fatalf("patched rules missing anti-loop:\n%s", rb)
+	}
+}
+
+func TestBuildClientTargetDefaultsAndFallback(t *testing.T) {
+	baseNode := Node{Name: "la10", Server: "23.238.13.36:26800", Password: "pw"}
+
+	cases := []struct {
+		name     string
+		addr     string
+		wantHost string
+		wantPort int
+	}{
+		{"default", defaultSettings().ListenAddr, "127.0.0.1", 5678},
+		{"empty", "", "127.0.0.1", 5678},
+		{"invalid", "bad-addr", "127.0.0.1", 5678},
+		{"zero_port", "127.0.0.1:0", "127.0.0.1", 5678},
+		{"negative_port", "127.0.0.1:-1", "127.0.0.1", 5678},
+		{"wildcard_host", "0.0.0.0:9090", "127.0.0.1", 9090},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &State{
+				Active:   baseNode.Name,
+				Nodes:    []Node{baseNode},
+				Settings: Settings{ListenAddr: tc.addr, Paths: defaultPaths},
+			}
+			ct, err := buildClientTarget(st)
+			if err != nil {
+				t.Fatalf("buildClientTarget(%q) error: %v", tc.addr, err)
+			}
+			if ct.SocksHost != tc.wantHost || ct.SocksPort != tc.wantPort {
+				t.Fatalf("buildClientTarget(%q) = %s:%d, want %s:%d", tc.addr, ct.SocksHost, ct.SocksPort, tc.wantHost, tc.wantPort)
+			}
+		})
 	}
 }

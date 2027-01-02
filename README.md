@@ -96,7 +96,7 @@ curl -fsSL https://v4.gh-proxy.org/https://github.com/guowanghushifu/tsubasactl/
 ```sh
 tsb                          # 打开交互菜单
 tsb add 'tsubasa://...'      # 添加单条链接或 base64/多行订阅地址
-tsb start                    # 后台启动，默认监听 127.0.0.1:1080 混合代理
+tsb start                    # 后台启动，默认监听 127.0.0.1:5678 混合代理
 tsb test --speed             # 测出口 IP、首包延迟与单线程下载（支持 --speed 100，403 自动切换就近节点）
 tsb setup                    # 一键配置第三方客户端（sing-box / Clash / v2rayN）
 tsb guide                    # 打印带当前节点 IP 的 v2rayN 和 Clash 文字配置
@@ -120,7 +120,7 @@ tsb uninstall                # 彻底卸载客户端、核心与配置
 
 ## 一键配置第三方客户端（sing-box / Clash / v2rayN）
 
-`tsb` 只在本地 `127.0.0.1:1080` 提供 SOCKS5 和 HTTP 混合代理，本身不做分流。现在可以直接用 `tsb setup` 给 **sing-box**、**Clash / Clash Verge / mihomo** 和 **v2rayN** 做一键配置，每款都支持两条路径：
+`tsb` 只在本地 `127.0.0.1:5678` 提供 SOCKS5 和 HTTP 混合代理，本身不做分流。现在可以直接用 `tsb setup` 给 **sing-box**、**Clash / Clash Verge / mihomo** 和 **v2rayN** 做一键配置，每款都支持两条路径：
 
 - **路径 1（`new` 零配置生成）**：从零生成可直接导入或运行的完整配置，自动写入本地 SOCKS5 出站、顶部服务器 IP 防回环直连、国内直连分流以及 TUN `system` 协议栈和 `route_exclude_address`
 - **路径 2（`patch` 修改已有配置）**：自动备份原文件为 `.bak-<时间戳>`，再幂等注入 Tsubasa 节点、顶部防回环直连规则，并把已有 TUN 入站的 `stack` 改为 `system`、补进 `<服务器IP>/32` 排除地址；重复执行不会产生重复条目

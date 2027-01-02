@@ -232,8 +232,8 @@ func menuSettings(st *State) {
 		info("当前设置：监听 %s  |  paths=%d  |  hop=%s  |  FEC=%v  |  GitHub加速=%s",
 			st.Settings.ListenAddr, st.Settings.Paths, st.Settings.Hop, st.Settings.FEC, ghStr)
 		i := choose([]string{
-			"修改本地代理端口（默认 127.0.0.1:1080）",
-			"修改并发路径数 paths（默认 1 省流量，312.25+ 晚高峰冲下载可设 2-4）",
+			fmt.Sprintf("修改本地代理端口（默认 %s）", defaultListenAddr),
+			fmt.Sprintf("修改并发路径数 paths（默认 %d，省流量可改为 1-2，范围 1-16）", defaultPaths),
 			"修改定期换源端口间隔 hop（默认 10m，填 0 关闭）",
 			"开关 FEC 前向纠错（默认开）",
 			fmt.Sprintf("开关 GitHub 下载加速（%s，默认关）", ghProxyBase),
@@ -246,7 +246,7 @@ func menuSettings(st *State) {
 			_, oldPortStr, _ := net.SplitHostPort(st.Settings.ListenAddr)
 			oldPort, _ := strconv.Atoi(oldPortStr)
 			if oldPort <= 0 {
-				oldPort = 1080
+				oldPort = defaultListenPort
 			}
 			p := askInt("本地代理监听端口", oldPort, 1, 65535)
 			lan := confirm("允许局域网其他设备连接（0.0.0.0）？默认仅本机", false)
@@ -294,7 +294,7 @@ func menuSettings(st *State) {
 func printGuide(st *State) {
 	host, port, err := net.SplitHostPort(st.Settings.ListenAddr)
 	if err != nil {
-		host, port = "127.0.0.1", "1080"
+		host, port = "127.0.0.1", strconv.Itoa(defaultListenPort)
 	}
 	if host == "0.0.0.0" || host == "" {
 		host = "127.0.0.1"

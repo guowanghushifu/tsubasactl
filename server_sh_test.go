@@ -397,6 +397,15 @@ cat "$INFO_FILE"
 			if tc.wantYamaTP != "" && !strings.Contains(infoPart, tc.wantYamaTP) {
 				t.Errorf("yamabiko.toml 缺少 %s：\n%s", tc.wantYamaTP, infoPart)
 			}
+			for _, want := range []string{
+				`socks-listen = "127.0.0.1:5678"`,
+				`paths        = 4`,
+				`paths    = 4`,
+			} {
+				if !strings.Contains(infoPart, want) {
+					t.Errorf("yamabiko.toml 模板缺少 %s：\n%s", want, infoPart)
+				}
+			}
 			if tc.lookSite != "" && !tc.wantObfs {
 				if !strings.Contains(infoPart, `look-name    = "`+tc.lookSite+`"`) {
 					t.Errorf("yamabiko.toml 缺少 look-name：\n%s", infoPart)

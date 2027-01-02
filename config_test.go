@@ -27,8 +27,8 @@ func TestParseURIAndRenderTOML(t *testing.T) {
 	for _, want := range []string{
 		`password     = "secret123"`,
 		`exits        = ["dedirock-Tsubasa=23.238.13.36:26800"]`,
-		`socks-listen = "127.0.0.1:1080"`,
-		`paths        = 1`,
+		`socks-listen = "127.0.0.1:5678"`,
+		`paths        = 4`,
 		`hop          = "10m"`,
 		`look         = "quic"`,
 		`look-name    = "www.bing.com"`,
@@ -129,9 +129,9 @@ func TestParseURIAndRenderFakeTCP(t *testing.T) {
 	for _, want := range []string{
 		`password     = "some_password"`,
 		`exits        = ["HDZ-SFO2-FakeTCP=23.82.99.2:15301"]`,
-		`socks-listen = "127.0.0.1:1080"`,
+		`socks-listen = "127.0.0.1:5678"`,
 		`transport    = "faketcp"`,
-		`paths        = 1`,
+		`paths        = 4`,
 		`look         = "tls"`,
 		`look-name    = "www.fastly.com"`,
 		"enabled = true",
@@ -155,7 +155,7 @@ func TestParseURIAndRenderFakeTCP(t *testing.T) {
 	tomlAuto := RenderYamabikoTOML(nAuto, defaultSettings())
 	for _, want := range []string{
 		`transport    = "faketcp-auto"`,
-		`paths        = 1`,
+		`paths        = 4`,
 		`look         = "quic"`,
 		`look-name    = "www.fastly.com"`,
 	} {
@@ -532,5 +532,41 @@ func TestParseTestSpeedArgs(t *testing.T) {
 		if got, err := parseTestSpeedArgs(args); err == nil {
 			t.Errorf("parseTestSpeedArgs(%v) expected error, got %d", args, got)
 		}
+	}
+}
+
+func TestDefaultSettingsAndLoadState(t *testing.T) {
+	def := defaultSettings()
+	if def.ListenAddr != "127.0.0.1:5678" || def.Paths != 4 {
+		t.Fatalf("defaultSettings() = %+v, want ListenAddr=127.0.0.1:5678 Paths=4", def)
+	}
+
+	dir := t.TempDir()
+	t.Setenv("TSUBASA_CLI_HOME", dir)
+
+	// 1. 配置文件不存在时使用默认值
+	missing := loadState()
+	if missing.Settings.ListenAddr != "127.0.0.1:5678" || missing.Settings.Paths != 4 {
+		t.Fatalf("loadState() missing file = %+v", missing.Settings)
+	}
+
+	// 2. 空 listen_addr 或 paths <= 0 回退到默认值
+	fallbackJSON := `{"settings":{"listen_addr":"","paths":0,"hop":"10m","fec":true}}`
+	if err := os.WriteFile(stateFile(), []byte(fallbackJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fallback := loadState()
+	if fallback.Settings.ListenAddr != "127.0.0.1:5678" || fallback.Settings.Paths != 4 {
+		t.Fatalf("loadState() fallback = %+v", fallback.Settings)
+	}
+
+	// 3. 保留用户显式保存的配置
+	customJSON := `{"settings":{"listen_addr":"127.0.0.1:1080","paths":1,"hop":"10m","fec":true}}`
+	if err := os.WriteFile(stateFile(), []byte(customJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	custom := loadState()
+	if custom.Settings.ListenAddr != "127.0.0.1:1080" || custom.Settings.Paths != 1 {
+		t.Fatalf("loadState() custom = %+v, want ListenAddr=127.0.0.1:1080 Paths=1", custom.Settings)
 	}
 }
