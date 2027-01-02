@@ -77,11 +77,19 @@ tsb route off                           # 关闭服务端分流（清规则停�
 curl -fsSL https://github.com/guowanghushifu/tsubasactl/releases/latest/download/install.sh | sh
 ```
 
+国内网络直连 GitHub 较慢或不通时，可使用 GitHub 下载加速（安装脚本与二进制下载链接前均加上 `https://v4.gh-proxy.org/`，并在右侧传入 `TSUBASA_GH_PROXY=1`）：
+
+```sh
+curl -fsSL https://v4.gh-proxy.org/https://github.com/guowanghushifu/tsubasactl/releases/latest/download/install.sh | TSUBASA_GH_PROXY=1 sh
+```
+
+`TSUBASA_GH_PROXY=1` 会让 `install.sh` 优先走 `https://v4.gh-proxy.org` 下载 `tsb` 二进制（失败时自动回退直连），并自动传递给安装后启动的首次 `tsb` 会话。如需长期开启，可在 `tsb` 菜单「`8. 修改设置`」或「`10. 更新`」中打开 **GitHub 下载加速**，之后 `tsb` 自更新与 `yamabiko` 核心首次下载/更新都会优先走加速节点（失败自动回退直连）；也支持命令行临时启用：`TSUBASA_GH_PROXY=1 tsb update`。
+
 脚本按系统架构从 Releases 下载 `tsb`，不需要 root，依次尝试装进 `/opt/homebrew/bin` 或 `/usr/local/bin`，均不可写时落到 `~/.local/bin` 并在不在 `PATH` 时给出提示。升级 `tsb` 本身可直接执行 `tsb update`（或在菜单选 10），也可重跑这条命令。
 
 ### Windows
 
-到 [Releases](https://github.com/guowanghushifu/tsubasactl/releases/latest) 下载 `tsb-windows-amd64.exe`，可改名为 `tsb.exe` 后在 PowerShell 里运行。Windows 版本目前属于实验性构建，暂未在真机完成实测。
+到 [Releases](https://github.com/guowanghushifu/tsubasactl/releases/latest) 下载 `tsb-windows-amd64.exe`（加速直链：`https://v4.gh-proxy.org/https://github.com/guowanghushifu/tsubasactl/releases/latest/download/tsb-windows-amd64.exe`），可改名为 `tsb.exe` 后在 PowerShell 里运行。Windows 版本目前属于实验性构建，暂未在真机完成实测。
 
 ### 常用命令
 
@@ -97,7 +105,7 @@ tsb update                   # 检查并更新 tsb 客户端与官方 yamabiko �
 tsb uninstall                # 彻底卸载客户端、核心与配置
 ```
 
-首次启动会自动拉取对应系统的官方 `yamabiko` 二进制。节点、日志、配置和核心都放在用户主目录下的 `.tsubasa-cli`，可通过环境变量 `TSUBASA_CLI_HOME` 修改。
+首次启动会自动拉取对应系统的官方 `yamabiko` 二进制。节点、日志、配置和核心都放在用户主目录下的 `.tsubasa-cli`，可通过环境变量 `TSUBASA_CLI_HOME` 修改；临时开启或关闭 GitHub 下载加速可通过环境变量 `TSUBASA_GH_PROXY=1` / `0` 控制。
 
 ### Fake-TCP 模式说明
 

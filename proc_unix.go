@@ -181,9 +181,17 @@ func runWithSudo(subArgs []string) error {
 	if err != nil || exe == "" {
 		exe = os.Args[0]
 	}
-	var sudoArgs []string
+	var envArgs []string
 	if customHome := strings.TrimSpace(os.Getenv("TSUBASA_CLI_HOME")); customHome != "" {
-		sudoArgs = append(sudoArgs, "env", "TSUBASA_CLI_HOME="+customHome)
+		envArgs = append(envArgs, "TSUBASA_CLI_HOME="+customHome)
+	}
+	if ghProxy := strings.TrimSpace(os.Getenv("TSUBASA_GH_PROXY")); ghProxy != "" {
+		envArgs = append(envArgs, "TSUBASA_GH_PROXY="+ghProxy)
+	}
+	var sudoArgs []string
+	if len(envArgs) > 0 {
+		sudoArgs = append(sudoArgs, "env")
+		sudoArgs = append(sudoArgs, envArgs...)
 	}
 	sudoArgs = append(sudoArgs, exe)
 	sudoArgs = append(sudoArgs, subArgs...)

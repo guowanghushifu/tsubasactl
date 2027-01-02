@@ -5,12 +5,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAndCompareSemver(t *testing.T) {
@@ -323,5 +325,285 @@ func TestPerformSelfUpdatePermissionDelegation(t *testing.T) {
 	})
 	if err != nil || !updated || !delegated || newVer != "1.2.6" {
 		t.Fatalf("delegation failed: updated=%v delegated=%v newVer=%q err=%v", updated, delegated, newVer, err)
+	}
+}
+
+func TestGHProxyURLHelpers(t *testing.T) {
+	yesURLs := []string{
+		"https://github.com/guowanghushifu/tsubasactl/releases/download/v1.2.8/tsb-darwin-arm64",
+		"https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest",
+		"https://raw.githubusercontent.com/guowanghushifu/tsubasactl/main/install.sh",
+		"https://release-assets.githubusercontent.com/asset/1",
+		"https://objects.githubusercontent.com/obj/1",
+	}
+	for _, u := range yesURLs {
+		if !isGitHubURL(u) {
+			t.Errorf("isGitHubURL(%q) = false, want true", u)
+		}
+	}
+	noURLs := []string{
+		"http://127.0.0.1:8080/sha256sums.txt",
+		"https://v4.gh-proxy.org/https://github.com/guowanghushifu/tsubasactl/releases/download/v1.2.8/tsb-darwin-arm64",
+		"ftp://github.com/a/b",
+		"://bad-url",
+	}
+	for _, u := range noURLs {
+		if isGitHubURL(u) {
+			t.Errorf("isGitHubURL(%q) = true, want false", u)
+		}
+	}
+
+	raw := "https://github.com/guowanghushifu/tsubasactl/releases/download/v1.2.8/tsb-darwin-arm64"
+	want := "https://v4.gh-proxy.org/" + raw
+	if got := ghProxyURL(raw, ghProxyBase); got != want {
+		t.Errorf("ghProxyURL = %q, want %q", got, want)
+	}
+	if got := ghProxyURL(raw, ghProxyBase+"/"); got != want {
+		t.Errorf("ghProxyURL with trailing slash = %q, want %q", got, want)
+	}
+	if got := ghProxyURL(want, ghProxyBase); got != want {
+		t.Errorf("ghProxyURL double wrap = %q, want %q", got, want)
+	}
+	if got := ghProxyURL("http://127.0.0.1:8080/a", ghProxyBase); got != "http://127.0.0.1:8080/a" {
+		t.Errorf("ghProxyURL loopback = %q", got)
+	}
+	if got := ghProxyURL(raw, ""); got != raw {
+		t.Errorf("ghProxyURL empty base = %q, want %q", got, raw)
+	}
+
+	boolCases := []struct {
+		raw     string
+		wantVal bool
+		wantSet bool
+	}{
+		{"1", true, true},
+		{"true", true, true},
+		{"YES", true, true},
+		{" on ", true, true},
+		{"https://v4.gh-proxy.org", true, true},
+		{"https://v4.gh-proxy.org/", true, true},
+		{"0", false, true},
+		{"false", false, true},
+		{"NO", false, true},
+		{"off", false, true},
+		{"", false, false},
+		{"   ", false, false},
+		{"unknown", false, false},
+	}
+	for _, tc := range boolCases {
+		v, s := parseEnvBool(tc.raw)
+		if v != tc.wantVal || s != tc.wantSet {
+			t.Errorf("parseEnvBool(%q) = (%v, %v), want (%v, %v)", tc.raw, v, s, tc.wantVal, tc.wantSet)
+		}
+	}
+
+	t.Setenv("TSUBASA_GH_PROXY", "")
+	if effectiveGitHubProxy(&State{Settings: Settings{GitHubProxy: false}}) {
+		t.Errorf("expected false when both env and state are disabled")
+	}
+	if !effectiveGitHubProxy(&State{Settings: Settings{GitHubProxy: true}}) {
+		t.Errorf("expected true when state enables GitHubProxy")
+	}
+	t.Setenv("TSUBASA_GH_PROXY", "1")
+	if !effectiveGitHubProxy(&State{Settings: Settings{GitHubProxy: false}}) {
+		t.Errorf("expected env=1 to override state=false")
+	}
+	t.Setenv("TSUBASA_GH_PROXY", "0")
+	if effectiveGitHubProxy(&State{Settings: Settings{GitHubProxy: true}}) {
+		t.Errorf("expected env=0 to override state=true")
+	}
+}
+
+func TestGHFetcherAcceleratedDownloadAndAPI(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/https://github.com/guowanghushifu/tsubasactl/releases/download/v1.2.8/tsb-darwin-arm64":
+			_, _ = w.Write([]byte("binary-ok"))
+		case "/https://api.github.com/repos/guowanghushifu/tsubasactl/releases/latest":
+			if got := r.Header.Get("Accept"); got != "application/vnd.github+json" {
+				t.Errorf("unexpected Accept header: %q", got)
+			}
+			_, _ = w.Write([]byte(`{"tag_name":"v1.2.8"}`))
+		case "/https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest":
+			_, _ = w.Write([]byte(`{"tag_name":"v314.75"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	f := &ghFetcher{ghProxy: true, ghProxyBase: srv.URL}
+
+	resp, err := f.get("https://github.com/guowanghushifu/tsubasactl/releases/download/v1.2.8/tsb-darwin-arm64", 10*time.Second, false)
+	if err != nil {
+		t.Fatalf("f.get accelerated error: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "binary-ok" {
+		t.Fatalf("f.get accelerated = (%d, %q)", resp.StatusCode, string(body))
+	}
+
+	if tag := f.latestTag("guowanghushifu/tsubasactl"); tag != "1.2.8" {
+		t.Errorf("latestTag(tsubasactl) = %q, want %q", tag, "1.2.8")
+	}
+	if tag := f.latestTag("AFK-in-RL/yamabiko"); tag != "314.75" {
+		t.Errorf("latestTag(yamabiko) = %q, want %q", tag, "314.75")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func testHTTPResponse(status int, body string, headers map[string]string) *http.Response {
+	hdr := make(http.Header)
+	for k, v := range headers {
+		hdr.Set(k, v)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     hdr,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestGHFetcherAcceleratedFallback(t *testing.T) {
+	assetURL := "https://github.com/guowanghushifu/tsubasactl/releases/download/v1.2.8/tsb-darwin-arm64"
+	accelAssetURL := ghProxyBase + "/" + assetURL
+
+	// 1. 加速节点返回 HTTP 502 时回退原始 GitHub URL
+	var seen1 []string
+	f1 := &ghFetcher{
+		ghProxy:     true,
+		ghProxyBase: ghProxyBase,
+		transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			seen1 = append(seen1, u)
+			if u == accelAssetURL {
+				return testHTTPResponse(http.StatusBadGateway, "bad gateway", nil), nil
+			}
+			if u == assetURL {
+				return testHTTPResponse(http.StatusOK, "direct-ok", nil), nil
+			}
+			return testHTTPResponse(http.StatusNotFound, "", nil), nil
+		}),
+	}
+	resp1, err := f1.get(assetURL, 10*time.Second, false)
+	if err != nil {
+		t.Fatalf("fallback on 502 error: %v", err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if string(b1) != "direct-ok" || len(seen1) != 2 || seen1[0] != accelAssetURL || seen1[1] != assetURL {
+		t.Fatalf("unexpected 502 fallback: body=%q seen=%v", string(b1), seen1)
+	}
+
+	// 2. 加速节点网络报错时回退原始 GitHub URL
+	var seen2 []string
+	f2 := &ghFetcher{
+		ghProxy:     true,
+		ghProxyBase: ghProxyBase,
+		transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			seen2 = append(seen2, u)
+			if u == accelAssetURL {
+				return nil, errors.New("dial timeout")
+			}
+			if u == assetURL {
+				return testHTTPResponse(http.StatusOK, "direct-after-err", nil), nil
+			}
+			return testHTTPResponse(http.StatusNotFound, "", nil), nil
+		}),
+	}
+	resp2, err := f2.get(assetURL, 10*time.Second, false)
+	if err != nil {
+		t.Fatalf("fallback on network error: %v", err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if string(b2) != "direct-after-err" || len(seen2) != 2 || seen2[0] != accelAssetURL || seen2[1] != assetURL {
+		t.Fatalf("unexpected network fallback: body=%q seen=%v", string(b2), seen2)
+	}
+
+	// 3. API 查版本返回 429 时回退直连 /releases/latest（不带代理前缀）
+	apiTSB := ghProxyBase + "/https://api.github.com/repos/guowanghushifu/tsubasactl/releases/latest"
+	directTSB := "https://github.com/guowanghushifu/tsubasactl/releases/latest"
+	var seen3 []string
+	f3 := &ghFetcher{
+		ghProxy:     true,
+		ghProxyBase: ghProxyBase,
+		transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			seen3 = append(seen3, u)
+			if u == apiTSB {
+				return testHTTPResponse(http.StatusTooManyRequests, "rate limited", nil), nil
+			}
+			if u == directTSB {
+				return testHTTPResponse(http.StatusFound, "", map[string]string{
+					"Location": "https://github.com/guowanghushifu/tsubasactl/releases/tag/v1.2.9",
+				}), nil
+			}
+			return testHTTPResponse(http.StatusNotFound, "", nil), nil
+		}),
+	}
+	if tag := f3.latestTag("guowanghushifu/tsubasactl"); tag != "1.2.9" || len(seen3) != 2 || seen3[0] != apiTSB || seen3[1] != directTSB {
+		t.Fatalf("unexpected latestTag 429 fallback: tag=%q seen=%v", tag, seen3)
+	}
+
+	// 4. API 查版本网络报错时回退直连 /releases/latest
+	apiYama := ghProxyBase + "/https://api.github.com/repos/AFK-in-RL/yamabiko/releases/latest"
+	directYama := "https://github.com/AFK-in-RL/yamabiko/releases/latest"
+	var seen4 []string
+	f4 := &ghFetcher{
+		ghProxy:     true,
+		ghProxyBase: ghProxyBase,
+		transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			u := r.URL.String()
+			seen4 = append(seen4, u)
+			if u == apiYama {
+				return nil, errors.New("connection reset")
+			}
+			if u == directYama {
+				return testHTTPResponse(http.StatusFound, "", map[string]string{
+					"Location": "https://github.com/AFK-in-RL/yamabiko/releases/tag/v314.75",
+				}), nil
+			}
+			return testHTTPResponse(http.StatusNotFound, "", nil), nil
+		}),
+	}
+	if tag := f4.latestTag("AFK-in-RL/yamabiko"); tag != "314.75" || len(seen4) != 2 || seen4[0] != apiYama || seen4[1] != directYama {
+		t.Fatalf("unexpected latestTag error fallback: tag=%q seen=%v", tag, seen4)
+	}
+}
+
+func TestStateSaveLoadGitHubProxy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TSUBASA_CLI_HOME", dir)
+
+	st := loadState()
+	if st.Settings.GitHubProxy {
+		t.Fatalf("default GitHubProxy should be false")
+	}
+
+	st.Settings.GitHubProxy = true
+	if err := st.save(); err != nil {
+		t.Fatalf("save state failed: %v", err)
+	}
+	reloaded := loadState()
+	if !reloaded.Settings.GitHubProxy {
+		t.Fatalf("expected reloaded GitHubProxy to be true")
+	}
+
+	legacy := `{"active":"","settings":{"listen_addr":"127.0.0.1:1080","paths":1,"hop":"10m","fec":true}}`
+	if err := os.WriteFile(stateFile(), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fromLegacy := loadState()
+	if fromLegacy.Settings.GitHubProxy {
+		t.Fatalf("legacy state without github_proxy should default to false")
 	}
 }

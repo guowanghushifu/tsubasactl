@@ -38,7 +38,21 @@ func usage() {
 
 环境变量：
   TSUBASA_CLI_HOME             自定义数据与核心存放目录（默认 ~/.tsubasa-cli）
+  TSUBASA_GH_PROXY             设为 1 开启 GitHub 下载加速（https://v4.gh-proxy.org）
 `, version)
+}
+
+func ghProxyStatusText(st *State) string {
+	if envVal, set := parseEnvBool(os.Getenv("TSUBASA_GH_PROXY")); set {
+		if envVal {
+			return fmt.Sprintf("开（%s，由环境变量启用）", ghProxyBase)
+		}
+		return "关（由环境变量禁用）"
+	}
+	if st != nil && st.Settings.GitHubProxy {
+		return fmt.Sprintf("开（%s）", ghProxyBase)
+	}
+	return "关"
 }
 
 func statusLine(st *State) {
@@ -75,6 +89,7 @@ func statusLine(st *State) {
 	}
 	fmt.Printf("  代理端口: %s   并发路径: %d   定时换端口: %s   FEC: %s\n",
 		st.Settings.ListenAddr, st.Settings.Paths, hopStr, fecStr)
+	fmt.Printf("  GitHub 加速: %s\n", ghProxyStatusText(st))
 	if n != nil && n.NeedsFakeTCP() {
 		printFakeTCPStatus(ver)
 	}
@@ -210,14 +225,20 @@ func menuManageNodes(st *State) {
 func menuSettings(st *State) {
 	for {
 		hr()
-		info("当前设置：监听 %s  |  paths=%d  |  hop=%s  |  FEC=%v",
-			st.Settings.ListenAddr, st.Settings.Paths, st.Settings.Hop, st.Settings.FEC)
+		ghStr := "关"
+		if st.Settings.GitHubProxy {
+			ghStr = "开"
+		}
+		info("当前设置：监听 %s  |  paths=%d  |  hop=%s  |  FEC=%v  |  GitHub加速=%s",
+			st.Settings.ListenAddr, st.Settings.Paths, st.Settings.Hop, st.Settings.FEC, ghStr)
 		i := choose([]string{
 			"修改本地代理端口（默认 127.0.0.1:1080）",
 			"修改并发路径数 paths（默认 1 省流量，312.25+ 晚高峰冲下载可设 2-4）",
 			"修改定期换源端口间隔 hop（默认 10m，填 0 关闭）",
 			"开关 FEC 前向纠错（默认开）",
+			fmt.Sprintf("开关 GitHub 下载加速（%s，默认关）", ghProxyBase),
 		}, 1)
+		needsRestart := true
 		switch i {
 		case -1:
 			return
@@ -248,13 +269,21 @@ func menuSettings(st *State) {
 			}
 		case 3:
 			st.Settings.FEC = !st.Settings.FEC
+		case 4:
+			st.Settings.GitHubProxy = !st.Settings.GitHubProxy
+			needsRestart = false
 		}
 		if err := st.save(); err != nil {
 			fail("保存失败：%v", err)
 			continue
 		}
 		ok("设置已保存")
-		if runningPID() > 0 && confirm("现在重启代理让新设置生效？", true) {
+		if i == 4 {
+			if _, set := parseEnvBool(os.Getenv("TSUBASA_GH_PROXY")); set {
+				warn("注意：当前环境变量 TSUBASA_GH_PROXY 已设置，会优先覆盖本地开关")
+			}
+		}
+		if needsRestart && runningPID() > 0 && confirm("现在重启代理让新设置生效？", true) {
 			if err := startDaemon(st); err != nil {
 				fail("%v", err)
 			}
@@ -338,7 +367,7 @@ func menu(st *State) {
   5. 测出口与下载测速
   6. 一键配置第三方客户端（sing-box / Clash / v2rayN）
   7. 查看接入文字指引
-  8. 修改设置（端口 / 路径数 / hop / FEC）
+  8. 修改设置（端口 / 路径数 / hop / FEC / GitHub 加速）
   9. 查看运行日志
  10. 更新（tsb 客户端 / yamabiko 核心）
  11. 卸载客户端（清理核心与配置）
@@ -390,26 +419,57 @@ func menu(st *State) {
 			hr()
 		case "10":
 			exeBefore, _ := resolveSelfUpdateTarget()
-			curCore := coreVersion()
-			if curCore == "" {
-				curCore = "未安装"
+			updatedSelf := false
+			var updateErr error
+			backToMain := false
+			for {
+				curCore := coreVersion()
+				if curCore == "" {
+					curCore = "未安装"
+				}
+				ghState := "关"
+				if effectiveGitHubProxy(st) {
+					ghState = "开"
+				}
+				i := choose([]string{
+					"全部检查并更新（tsb + yamabiko）",
+					fmt.Sprintf("仅更新 tsb 客户端（当前 %s）", version),
+					fmt.Sprintf("仅更新官方 yamabiko 核心（当前 %s）", curCore),
+					fmt.Sprintf("开关 GitHub 下载加速（当前：%s，%s）", ghState, ghProxyBase),
+				}, 1)
+				if i < 0 {
+					backToMain = true
+					break
+				}
+				if i == 3 {
+					st.Settings.GitHubProxy = !st.Settings.GitHubProxy
+					if err := st.save(); err != nil {
+						fail("保存失败：%v", err)
+					} else {
+						stateLabel := "关闭"
+						if st.Settings.GitHubProxy {
+							stateLabel = "开启（" + ghProxyBase + "）"
+						}
+						ok("已%s GitHub 下载加速", stateLabel)
+						if _, set := parseEnvBool(os.Getenv("TSUBASA_GH_PROXY")); set {
+							warn("注意：当前环境变量 TSUBASA_GH_PROXY 已设置，会优先覆盖本地开关")
+						}
+					}
+					continue
+				}
+				target := []string{"all", "self", "core"}[i]
+				updatedSelf, updateErr = runUpdate(st, target, true, false)
+				if updateErr != nil {
+					fail("%v", updateErr)
+				}
+				break
 			}
-			i := choose([]string{
-				"全部检查并更新（tsb + yamabiko）",
-				fmt.Sprintf("仅更新 tsb 客户端（当前 %s）", version),
-				fmt.Sprintf("仅更新官方 yamabiko 核心（当前 %s）", curCore),
-			}, 1)
-			if i < 0 {
+			if backToMain {
 				continue
-			}
-			target := []string{"all", "self", "core"}[i]
-			updatedSelf, err := runUpdate(st, target, true, false)
-			if err != nil {
-				fail("%v", err)
 			}
 			if updatedSelf {
 				if canReexecSelf() {
-					if err != nil {
+					if updateErr != nil {
 						pause()
 					}
 					info("tsb 已更新，正在重新加载新版本...")

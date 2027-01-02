@@ -31,10 +31,11 @@ type Node struct {
 }
 
 type Settings struct {
-	ListenAddr string `json:"listen_addr"` // 默认 127.0.0.1:1080
-	Paths      int    `json:"paths"`       // 默认 1
-	Hop        string `json:"hop"`         // 默认 10m，空表示关闭
-	FEC        bool   `json:"fec"`         // 默认 true
+	ListenAddr  string `json:"listen_addr"`            // 默认 127.0.0.1:1080
+	Paths       int    `json:"paths"`                  // 默认 1
+	Hop         string `json:"hop"`                    // 默认 10m，空表示关闭
+	FEC         bool   `json:"fec"`                    // 默认 true
+	GitHubProxy bool   `json:"github_proxy,omitempty"` // 默认 false，开启后走 https://v4.gh-proxy.org 加速 GitHub 下载
 }
 
 type State struct {

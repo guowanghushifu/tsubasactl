@@ -55,7 +55,7 @@ func prepareConfig(st *State) (Node, error) {
 	return *n, nil
 }
 
-func prepareFakeTCPStart(node Node, subCmd string) (delegated bool, err error) {
+func prepareFakeTCPStart(st *State, node Node, subCmd string) (delegated bool, err error) {
 	if !node.NeedsFakeTCP() {
 		return false, nil
 	}
@@ -65,7 +65,7 @@ func prepareFakeTCPStart(node Node, subCmd string) (delegated bool, err error) {
 			if isInteractiveTTY() {
 				warn("当前 yamabiko 版本 %s 低于 %s Fake-TCP 最低要求 %s", curVer, runtime.GOOS, minVer)
 				if confirm("是否现在自动更新官方 yamabiko 核心？", true) {
-					if uerr := installCore(""); uerr != nil {
+					if uerr := installCore(st, ""); uerr != nil {
 						if node.Transport == "faketcp" {
 							return false, fmt.Errorf("更新 yamabiko 失败：%v", uerr)
 						}
@@ -141,10 +141,10 @@ func startDaemon(st *State) error {
 	if active == nil {
 		return errors.New("还没有任何节点，请先添加 tsubasa:// 链接")
 	}
-	if err := ensureCore(); err != nil {
+	if err := ensureCore(st); err != nil {
 		return err
 	}
-	if delegated, err := prepareFakeTCPStart(*active, "start"); err != nil || delegated {
+	if delegated, err := prepareFakeTCPStart(st, *active, "start"); err != nil || delegated {
 		return err
 	}
 	if delegated, err := stopExistingForRestart("start", "代理已经在运行"); err != nil || delegated {
@@ -255,10 +255,10 @@ func runForeground(st *State) error {
 	if active == nil {
 		return errors.New("还没有任何节点，请先添加 tsubasa:// 链接")
 	}
-	if err := ensureCore(); err != nil {
+	if err := ensureCore(st); err != nil {
 		return err
 	}
-	if delegated, err := prepareFakeTCPStart(*active, "run"); err != nil || delegated {
+	if delegated, err := prepareFakeTCPStart(st, *active, "run"); err != nil || delegated {
 		return err
 	}
 	if delegated, err := stopExistingForRestart("run", "检测到后台已有代理在跑"); err != nil || delegated {

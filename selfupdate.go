@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -19,30 +21,90 @@ import (
 	"time"
 )
 
-const tsbRepo = "guowanghushifu/tsubasactl"
+const (
+	tsbRepo     = "guowanghushifu/tsubasactl"
+	ghProxyBase = "https://v4.gh-proxy.org"
+)
 
-// ghFetcher 访问 GitHub Releases，直连失败时在本地代理运行中自动回退走 SOCKS5
+func parseEnvBool(raw string) (val bool, set bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on", ghProxyBase, ghProxyBase + "/":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func effectiveGitHubProxy(st *State) bool {
+	if val, set := parseEnvBool(os.Getenv("TSUBASA_GH_PROXY")); set {
+		return val
+	}
+	return st != nil && st.Settings.GitHubProxy
+}
+
+func isGitHubURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "github.com", "api.github.com", "raw.githubusercontent.com",
+		"release-assets.githubusercontent.com", "objects.githubusercontent.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func ghProxyURL(rawURL, proxyBase string) string {
+	base := strings.TrimRight(strings.TrimSpace(proxyBase), "/")
+	if base == "" || !isGitHubURL(rawURL) || strings.HasPrefix(rawURL, base+"/") {
+		return rawURL
+	}
+	return base + "/" + rawURL
+}
+
+// ghFetcher 访问 GitHub Releases，可选开启加速节点并在失败时自动回退直连或本地 SOCKS5
 type ghFetcher struct {
-	proxyAddr string
-	useProxy  bool
+	proxyAddr   string
+	useProxy    bool
+	ghProxy     bool
+	ghProxyBase string            // 默认为 ghProxyBase 常量，单测可注入 mock 地址
+	transport   http.RoundTripper // 可选，供单测注入自定义 RoundTripper
+	loggedAccel bool              // 每个 fetcher 仅打印一次启用提示
 }
 
 func newGHFetcher(st *State) *ghFetcher {
-	if st == nil {
-		return &ghFetcher{}
+	f := &ghFetcher{
+		ghProxy:     effectiveGitHubProxy(st),
+		ghProxyBase: ghProxyBase,
 	}
-	return &ghFetcher{proxyAddr: strings.TrimSpace(st.Settings.ListenAddr)}
+	if st != nil {
+		f.proxyAddr = strings.TrimSpace(st.Settings.ListenAddr)
+	}
+	return f
 }
 
 func (f *ghFetcher) directClient(timeout time.Duration, noRedirect bool) *http.Client {
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
+	var tr http.RoundTripper
+	if f != nil && f.transport != nil {
+		tr = f.transport
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+		}
 	}
 	c := &http.Client{Transport: tr, Timeout: timeout}
 	if noRedirect {
@@ -63,24 +125,105 @@ func (f *ghFetcher) proxyClient(timeout time.Duration, noRedirect bool) *http.Cl
 	return c
 }
 
-func (f *ghFetcher) get(rawURL string, timeout time.Duration, noRedirect bool) (*http.Response, error) {
-	if f != nil && f.useProxy && f.proxyAddr != "" && tcpReachable(f.proxyAddr) {
-		return f.proxyClient(timeout, noRedirect).Get(rawURL)
+func doGet(client *http.Client, rawURL, accept string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
 	}
-	resp, err := f.directClient(timeout, noRedirect).Get(rawURL)
+	req.Header.Set("User-Agent", "tsb/"+version)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	return client.Do(req)
+}
+
+func (f *ghFetcher) activeGHProxyBase() string {
+	if f == nil || !f.ghProxy {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(f.ghProxyBase), "/")
+	if base == "" {
+		base = ghProxyBase
+	}
+	return base
+}
+
+func (f *ghFetcher) logAccelOnce(base string) {
+	if f == nil || f.loggedAccel {
+		return
+	}
+	f.loggedAccel = true
+	info("已开启 GitHub 下载加速：%s", base)
+}
+
+func (f *ghFetcher) getDirectOrSocks(rawURL string, timeout time.Duration, noRedirect bool) (*http.Response, error) {
+	if f != nil && f.useProxy && f.proxyAddr != "" && tcpReachable(f.proxyAddr) {
+		return doGet(f.proxyClient(timeout, noRedirect), rawURL, "")
+	}
+	resp, err := doGet(f.directClient(timeout, noRedirect), rawURL, "")
 	if err == nil {
 		return resp, nil
 	}
 	if f != nil && f.proxyAddr != "" && tcpReachable(f.proxyAddr) {
 		info("直连 GitHub 失败，尝试通过本地代理 %s 访问...", f.proxyAddr)
 		f.useProxy = true
-		return f.proxyClient(timeout, noRedirect).Get(rawURL)
+		return doGet(f.proxyClient(timeout, noRedirect), rawURL, "")
 	}
 	return nil, err
 }
 
-func (f *ghFetcher) latestTag(repo string) string {
-	resp, err := f.get("https://github.com/"+repo+"/releases/latest", 20*time.Second, true)
+func (f *ghFetcher) get(rawURL string, timeout time.Duration, noRedirect bool) (*http.Response, error) {
+	if base := f.activeGHProxyBase(); base != "" && isGitHubURL(rawURL) {
+		f.logAccelOnce(base)
+		accelURL := ghProxyURL(rawURL, base)
+		resp, err := doGet(f.directClient(timeout, noRedirect), accelURL, "")
+		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			return resp, nil
+		}
+		if err != nil {
+			warn("GitHub 加速节点访问失败（%v），回退至原始 GitHub 地址...", err)
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			warn("GitHub 加速节点返回 HTTP %d，回退至原始 GitHub 地址...", resp.StatusCode)
+		}
+		return f.getDirectOrSocks(rawURL, timeout, noRedirect)
+	}
+	return f.getDirectOrSocks(rawURL, timeout, noRedirect)
+}
+
+func (f *ghFetcher) latestTagViaProxyAPI(repo, base string) string {
+	f.logAccelOnce(base)
+	apiURL := ghProxyURL("https://api.github.com/repos/"+repo+"/releases/latest", base)
+	resp, err := doGet(f.directClient(20*time.Second, false), apiURL, "application/vnd.github+json")
+	if err != nil {
+		warn("通过 GitHub 加速查询 %s 版本失败（%v），回退至原始 GitHub 地址...", repo, err)
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		warn("通过 GitHub 加速查询 %s 版本失败（HTTP %d），回退至原始 GitHub 地址...", repo, resp.StatusCode)
+		return ""
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		warn("解析 GitHub 加速返回的版本信息失败（%v），回退至原始 GitHub 地址...", err)
+		return ""
+	}
+	tag := strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
+	tag = strings.TrimPrefix(tag, "V")
+	if tag == "" {
+		warn("通过 GitHub 加速未获取到 %s 版本号，回退至原始 GitHub 地址...", repo)
+		return ""
+	}
+	return tag
+}
+
+func (f *ghFetcher) latestTagDirect(repo string) string {
+	resp, err := f.getDirectOrSocks("https://github.com/"+repo+"/releases/latest", 20*time.Second, true)
 	if err != nil {
 		return ""
 	}
@@ -90,6 +233,15 @@ func (f *ghFetcher) latestTag(repo string) string {
 		return strings.TrimPrefix(loc[i+5:], "v")
 	}
 	return ""
+}
+
+func (f *ghFetcher) latestTag(repo string) string {
+	if base := f.activeGHProxyBase(); base != "" {
+		if tag := f.latestTagViaProxyAPI(repo, base); tag != "" {
+			return tag
+		}
+	}
+	return f.latestTagDirect(repo)
 }
 
 func parseSemver(v string) ([3]int, bool) {

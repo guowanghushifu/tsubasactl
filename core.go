@@ -122,15 +122,15 @@ func yamabikoAssetURL(ver string) (string, bool, error) {
 	}
 }
 
-func ensureCore() error {
+func ensureCore(st *State) error {
 	if coreVersion() != "" {
 		return nil
 	}
-	return installCore("")
+	return installCore(st, "")
 }
 
-func installCore(ver string) error {
-	return installCoreWithFetcher(newGHFetcher(nil), ver)
+func installCore(st *State, ver string) error {
+	return installCoreWithFetcher(newGHFetcher(st), ver)
 }
 
 func installCoreWithFetcher(f *ghFetcher, ver string) error {
